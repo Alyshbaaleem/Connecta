@@ -4,7 +4,7 @@ Real-time private 1-to-1 chat backend built with Node.js, Express 5, Socket.IO, 
 
 ## Requirements
 
-- Node.js `>= 20.0.0`
+- Node.js `>= 22`
 - MongoDB (local `mongod` or MongoDB Atlas)
 
 ## Local Setup
