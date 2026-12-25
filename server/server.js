@@ -9,8 +9,8 @@ async function startServer() {
 
   const { httpServer, io } = createServerApp(env);
 
-  httpServer.listen(env.port, () => {
-    console.log(`Connecta server listening on port ${env.port}`);
+  httpServer.listen(env.port, '0.0.0.0', () => {
+    console.log(`Connecta server listening on 0.0.0.0:${env.port}`);
   });
 
   const shutdown = async (signal) => {

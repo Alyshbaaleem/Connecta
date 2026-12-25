@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { MAX_MESSAGE_LENGTH } from '../utils/validation.js';
 
 const messageSchema = new mongoose.Schema(
   {
@@ -25,7 +26,7 @@ const messageSchema = new mongoose.Schema(
       required: true,
       trim: true,
       minlength: 1,
-      maxlength: 4000,
+      maxlength: MAX_MESSAGE_LENGTH,
     },
     status: {
       type: String,

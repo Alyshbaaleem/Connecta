@@ -3,8 +3,14 @@ import { z } from 'zod';
 import { User } from '../models/User.js';
 import { AppError } from '../utils/AppError.js';
 import { verifyAccessToken } from '../utils/tokens.js';
-import { objectIdSchema, toSocketErrorResponse } from '../utils/validation.js';
+import {
+  createCorsOptions,
+  MAX_MESSAGE_LENGTH,
+  objectIdSchema,
+  toSocketErrorResponse,
+} from '../utils/validation.js';
 import { PresenceTracker } from './presence.js';
+import { SocketRateLimiter } from './rateLimit.js';
 
 const messageSendSchema = z.object({
   conversationId: objectIdSchema,
@@ -13,7 +19,7 @@ const messageSendSchema = z.object({
     .string()
     .trim()
     .min(1, 'Message content cannot be empty')
-    .max(4000, 'Message content is too long'),
+    .max(MAX_MESSAGE_LENGTH, 'Message content is too long'),
 });
 
 const messageDeliveredSchema = z.object({
@@ -53,11 +59,13 @@ function sendAck(ack, payload) {
 }
 
 /**
- * Wrap a Socket.IO event handler with uniform Zod validation and error formatting.
+ * Wrap a Socket.IO event handler with rate limiting, Zod validation, and uniform error acks.
  */
-function withSocketValidation(schema, handler) {
+function withSocketHandler(socket, eventName, rateLimiter, schema, handler) {
   return async (rawPayload, ack) => {
     try {
+      rateLimiter.consume(socket.id, eventName);
+
       const parsed = schema.safeParse(rawPayload ?? {});
       if (!parsed.success) {
         const details = parsed.error.issues.map((issue) => ({
@@ -77,18 +85,16 @@ function withSocketValidation(schema, handler) {
 
 /**
  * Initialize Socket.IO on an HTTP server with JWT auth, presence, typing,
- * message persistence-before-emit, delivery/read receipts, and missed-message sync.
+ * per-socket rate limiting, persistence-before-emit, receipts, and missed-message sync.
  */
 export function initSocketServer(httpServer, env, deps) {
   const UserModel = deps.UserModel ?? User;
   const presence = deps.presence ?? new PresenceTracker();
+  const socketRateLimiter = new SocketRateLimiter(deps.socketRateLimits);
   const { conversationService, messageService, realtime } = deps;
 
   const io = new Server(httpServer, {
-    cors: {
-      origin: env.clientOrigin,
-      credentials: true,
-    },
+    cors: createCorsOptions(env.allowedOrigins),
   });
 
   if (realtime) {
@@ -154,114 +160,145 @@ export function initSocketServer(httpServer, env, deps) {
 
     socket.on(
       'message:send',
-      withSocketValidation(messageSendSchema, async (payload) => {
-        const result = await messageService.sendMessage({
-          senderId: userId,
-          conversationId: payload.conversationId,
-          clientId: payload.clientId,
-          content: payload.content,
-        });
-
-        // Emit only after MongoDB save succeeds; skip duplicate broadcasts on idempotent retries.
-        if (result.created) {
-          io.to(`user:${result.recipientId}`).emit('message:new', {
-            message: result.message,
+      withSocketHandler(
+        socket,
+        'message:send',
+        socketRateLimiter,
+        messageSendSchema,
+        async (payload) => {
+          const result = await messageService.sendMessage({
+            senderId: userId,
+            conversationId: payload.conversationId,
+            clientId: payload.clientId,
+            content: payload.content,
           });
-          socket.to(userRoom).emit('message:new', {
-            message: result.message,
-          });
-        }
 
-        return { message: result.message };
-      }),
+          // Emit only after MongoDB save succeeds; skip duplicate broadcasts on idempotent retries.
+          if (result.created) {
+            io.to(`user:${result.recipientId}`).emit('message:new', {
+              message: result.message,
+            });
+            socket.to(userRoom).emit('message:new', {
+              message: result.message,
+            });
+          }
+
+          return { message: result.message };
+        },
+      ),
     );
 
     socket.on(
       'message:delivered',
-      withSocketValidation(messageDeliveredSchema, async (payload) => {
-        const result = await messageService.markDelivered({
-          userId,
-          conversationId: payload.conversationId,
-          messageIds: payload.messageIds,
-        });
-
-        if (result.updatedCount > 0) {
-          io.to(`user:${result.recipientId}`).emit('message:status', {
+      withSocketHandler(
+        socket,
+        'message:delivered',
+        socketRateLimiter,
+        messageDeliveredSchema,
+        async (payload) => {
+          const result = await messageService.markDelivered({
+            userId,
             conversationId: payload.conversationId,
-            messageIds: result.updatedIds,
-            upToMessageId: null,
-            status: 'delivered',
-            byUserId: userId,
-            at: result.deliveredAt,
+            messageIds: payload.messageIds,
           });
-        }
 
-        return {
-          updatedCount: result.updatedCount,
-          deliveredAt: result.deliveredAt,
-        };
-      }),
+          if (result.updatedCount > 0) {
+            io.to(`user:${result.recipientId}`).emit('message:status', {
+              conversationId: payload.conversationId,
+              messageIds: result.updatedIds,
+              upToMessageId: null,
+              status: 'delivered',
+              byUserId: userId,
+              at: result.deliveredAt,
+            });
+          }
+
+          return {
+            updatedCount: result.updatedCount,
+            deliveredAt: result.deliveredAt,
+          };
+        },
+      ),
     );
 
     socket.on(
       'message:read',
-      withSocketValidation(messageReadSchema, async (payload) => {
-        const result = await messageService.markRead({
-          userId,
-          conversationId: payload.conversationId,
-          upToMessageId: payload.upToMessageId,
-        });
-
-        if (result.updatedCount > 0) {
-          const statusPayload = {
+      withSocketHandler(
+        socket,
+        'message:read',
+        socketRateLimiter,
+        messageReadSchema,
+        async (payload) => {
+          const result = await messageService.markRead({
+            userId,
             conversationId: payload.conversationId,
-            messageIds: result.updatedIds,
-            upToMessageId: result.upToMessageId,
-            status: 'read',
-            byUserId: userId,
-            at: result.readAt,
-          };
-          io.to(`user:${result.recipientId}`).emit('message:status', statusPayload);
-          socket.to(userRoom).emit('message:status', statusPayload);
-        }
+            upToMessageId: payload.upToMessageId,
+          });
 
-        return {
-          updatedCount: result.updatedCount,
-          readAt: result.readAt,
-        };
-      }),
+          if (result.updatedCount > 0) {
+            const statusPayload = {
+              conversationId: payload.conversationId,
+              messageIds: result.updatedIds,
+              upToMessageId: result.upToMessageId,
+              status: 'read',
+              byUserId: userId,
+              at: result.readAt,
+            };
+            io.to(`user:${result.recipientId}`).emit('message:status', statusPayload);
+            socket.to(userRoom).emit('message:status', statusPayload);
+          }
+
+          return {
+            updatedCount: result.updatedCount,
+            readAt: result.readAt,
+          };
+        },
+      ),
     );
 
     socket.on(
       'messages:sync',
-      withSocketValidation(messagesSyncSchema, async (payload) => {
-        return messageService.syncMissedMessages({
-          userId,
-          after: payload.after,
-          afterTimestamp: payload.afterTimestamp,
-          limit: payload.limit,
-        });
-      }),
+      withSocketHandler(
+        socket,
+        'messages:sync',
+        socketRateLimiter,
+        messagesSyncSchema,
+        async (payload) => {
+          return messageService.syncMissedMessages({
+            userId,
+            after: payload.after,
+            afterTimestamp: payload.afterTimestamp,
+            limit: payload.limit,
+          });
+        },
+      ),
     );
 
-    const handleTyping = (isTyping) =>
-      withSocketValidation(typingSchema, async (payload) => {
-        const { recipientId } = await conversationService.getConversationAndPartner(
-          payload.conversationId,
-          userId,
-        );
-        io.to(`user:${recipientId}`).emit('typing:update', {
-          conversationId: payload.conversationId,
-          userId,
-          isTyping,
-        });
-        return {};
-      });
+    const handleTyping = (eventName, isTyping) =>
+      withSocketHandler(
+        socket,
+        eventName,
+        socketRateLimiter,
+        typingSchema,
+        async (payload) => {
+          const { recipientId } = await conversationService.getConversationAndPartner(
+            payload.conversationId,
+            userId,
+          );
+          io.to(`user:${recipientId}`).emit('typing:update', {
+            conversationId: payload.conversationId,
+            userId,
+            isTyping,
+          });
+          return {};
+        },
+      );
 
-    socket.on('typing:start', handleTyping(true));
-    socket.on('typing:stop', handleTyping(false));
+    socket.on('typing:start', handleTyping('typing:start', true));
+    socket.on('typing:stop', handleTyping('typing:stop', false));
 
     socket.on('disconnect', async () => {
+      socketRateLimiter.clearSocket(socket.id);
       const becameOffline = presence.removeSocket(userId, socket.id);
       if (becameOffline) {
         const lastSeen = new Date();

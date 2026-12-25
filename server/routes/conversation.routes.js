@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { validate } from '../middleware/validate.js';
-import { objectIdSchema } from '../utils/validation.js';
+import { MAX_MESSAGE_LENGTH, objectIdSchema } from '../utils/validation.js';
 
 const listConversationsQuerySchema = z.object({
   before: z.iso.datetime({ offset: true }).optional(),
@@ -38,7 +38,7 @@ const sendMessageBodySchema = z.object({
     .string()
     .trim()
     .min(1, 'Message content cannot be empty')
-    .max(4000, 'Message content is too long'),
+    .max(MAX_MESSAGE_LENGTH, 'Message content is too long'),
 });
 
 const markReadBodySchema = z.object({

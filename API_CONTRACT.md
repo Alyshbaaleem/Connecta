@@ -53,7 +53,8 @@ All REST errors (`4xx`/`5xx`) and Socket.IO acknowledgement failures follow this
 | `403` | `FORBIDDEN` | Authenticated user is not a participant of the requested resource |
 | `404` | `NOT_FOUND` | Endpoint, user, conversation, or message does not exist |
 | `409` | `CONFLICT` | Duplicate username/email or duplicate resource state |
-| `429` | `RATE_LIMITED` | Too many requests from client/IP |
+| `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds the 16 KB JSON size limit |
+| `429` | `RATE_LIMITED` | Too many requests from client/IP or socket |
 | `500` | `INTERNAL_ERROR` | Unhandled server error (never exposes stack traces in production) |
 
 ---
@@ -70,7 +71,7 @@ All REST errors (`4xx`/`5xx`) and Socket.IO acknowledgement failures follow this
 
 ### 3.1 Health
 
-#### `GET /api/v1/health`
+#### `GET /health` and `GET /api/v1/health`
 - **Auth**: Public
 - **Response `200`**:
 ```json

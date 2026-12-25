@@ -30,13 +30,24 @@ export function createErrorHandler(env) {
       return res.status(err.statusCode).json({ ok: false, error: errorPayload });
     }
 
-    // Malformed JSON request body
+    // Malformed or oversized JSON request body
     if (err instanceof SyntaxError && err.type === 'entity.parse.failed') {
       return res.status(400).json({
         ok: false,
         error: {
           code: 'BAD_REQUEST',
           message: 'Malformed JSON body',
+          ...(requestId ? { requestId } : {}),
+        },
+      });
+    }
+
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({
+        ok: false,
+        error: {
+          code: 'PAYLOAD_TOO_LARGE',
+          message: 'Request body exceeds size limit',
           ...(requestId ? { requestId } : {}),
         },
       });

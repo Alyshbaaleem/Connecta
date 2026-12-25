@@ -1,4 +1,5 @@
 import http from 'node:http';
+import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
@@ -19,6 +20,7 @@ import { createMessageService } from './services/message.service.js';
 import { createUserService } from './services/user.service.js';
 import { initSocketServer } from './sockets/index.js';
 import { PresenceTracker } from './sockets/presence.js';
+import { createCorsOptions } from './utils/validation.js';
 
 /**
  * Build and configure the Express application without starting a network listener.
@@ -28,18 +30,25 @@ export function createApp(env, options = {}) {
   const app = express();
   const presence = options.presence ?? new PresenceTracker();
   const realtime = options.realtime ?? { emitToUser: () => {} };
+  const publicDir = options.publicDir ?? path.resolve(process.cwd(), 'public');
 
-  app.use(helmet());
+  app.set('trust proxy', env.trustProxy);
+
   app.use(
-    cors({
-      origin: env.clientOrigin,
-      credentials: true,
+    helmet({
+      contentSecurityPolicy: {
+        useDefaults: true,
+        directives: {
+          'connect-src': ["'self'", 'ws:', 'wss:', ...env.allowedOrigins],
+        },
+      },
     }),
   );
+  app.use(cors(createCorsOptions(env.allowedOrigins)));
   app.use(requestIdMiddleware);
   app.use(express.json({ limit: '16kb' }));
 
-  app.get('/api/v1/health', (_req, res) => {
+  const healthHandler = (_req, res) => {
     res.status(200).json({
       ok: true,
       data: {
@@ -47,7 +56,9 @@ export function createApp(env, options = {}) {
         timestamp: new Date().toISOString(),
       },
     });
-  });
+  };
+  app.get('/health', healthHandler);
+  app.get('/api/v1/health', healthHandler);
 
   const requireAuth = createRequireAuth(env, { UserModel: options.UserModel });
   const { authRateLimiter, refreshRateLimiter, messageRateLimiter } =
@@ -111,6 +122,9 @@ export function createApp(env, options = {}) {
     }),
   );
 
+  // Serve static frontend files from public/ on the same origin when present.
+  app.use(express.static(publicDir));
+
   app.use(notFoundHandler);
   app.use(createErrorHandler(env));
 
@@ -125,6 +139,7 @@ export function createServerApp(env, options = {}) {
   const httpServer = http.createServer(app);
   const { io, presence } = initSocketServer(httpServer, env, {
     UserModel: options.UserModel,
+    socketRateLimits: options.socketRateLimits,
     ...app.locals.services,
   });
 

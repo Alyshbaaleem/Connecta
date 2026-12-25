@@ -1,10 +1,28 @@
 import { z } from 'zod';
 import { AppError } from './AppError.js';
 
+export const MAX_MESSAGE_LENGTH = 4000;
+
 export const objectIdSchema = z
   .string()
   .trim()
   .regex(/^[0-9a-fA-F]{24}$/, 'Invalid ID format');
+
+/**
+ * Shared CORS options enforcing an explicit origin allowlist for HTTP and Socket.IO.
+ * @param {readonly string[]} allowedOrigins
+ */
+export function createCorsOptions(allowedOrigins) {
+  return {
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new AppError(403, 'FORBIDDEN', 'Origin not allowed by CORS'));
+    },
+    credentials: true,
+  };
+}
 
 /**
  * Escape user input before building a RegExp to prevent ReDoS.

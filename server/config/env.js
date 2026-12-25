@@ -2,17 +2,22 @@ import { z } from 'zod';
 
 const durationPattern = /^\d+(ms|s|m|h|d)$/;
 
+function parseAllowedOrigins(raw) {
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
     PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+    TRUST_PROXY: z.coerce.number().int().min(0).max(5).optional(),
     CLIENT_ORIGIN: z
       .string()
       .trim()
       .min(1, 'CLIENT_ORIGIN is required')
-      .refine((val) => val !== '*', {
-        message: 'CLIENT_ORIGIN cannot be "*" when credentials are enabled',
-      })
       .default('http://localhost:3000'),
     MONGODB_URI: z.string().trim().min(1, 'MONGODB_URI is required'),
     JWT_ACCESS_SECRET: z
@@ -34,6 +39,43 @@ const envSchema = z
     BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).default(12),
   })
   .superRefine((data, ctx) => {
+    const origins = parseAllowedOrigins(data.CLIENT_ORIGIN);
+    if (origins.length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CLIENT_ORIGIN'],
+        message: 'CLIENT_ORIGIN must contain at least one valid origin',
+      });
+    }
+    for (const origin of origins) {
+      if (origin === '*') {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['CLIENT_ORIGIN'],
+          message: 'CLIENT_ORIGIN cannot contain "*" when credentials are enabled',
+        });
+        continue;
+      }
+      try {
+        const parsedUrl = new URL(origin);
+        if (
+          (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') ||
+          parsedUrl.origin !== origin
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['CLIENT_ORIGIN'],
+            message: `Invalid CORS origin "${origin}" (expected scheme://host[:port] with no trailing slash)`,
+          });
+        }
+      } catch {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['CLIENT_ORIGIN'],
+          message: `Invalid CORS origin "${origin}"`,
+        });
+      }
+    }
     if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
       ctx.addIssue({
         code: 'custom',
@@ -64,10 +106,15 @@ export function loadEnv(source = process.env) {
   }
 
   const parsed = result.data;
+  const allowedOrigins = Object.freeze(parseAllowedOrigins(parsed.CLIENT_ORIGIN));
+  const trustProxy = parsed.TRUST_PROXY ?? (parsed.NODE_ENV === 'production' ? 1 : 0);
+
   return Object.freeze({
     nodeEnv: parsed.NODE_ENV,
     port: parsed.PORT,
-    clientOrigin: parsed.CLIENT_ORIGIN,
+    trustProxy,
+    allowedOrigins,
+    clientOrigin: allowedOrigins[0],
     mongodbUri: parsed.MONGODB_URI,
     jwtAccessSecret: parsed.JWT_ACCESS_SECRET,
     jwtRefreshSecret: parsed.JWT_REFRESH_SECRET,
