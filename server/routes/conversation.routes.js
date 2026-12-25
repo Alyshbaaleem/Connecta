@@ -4,7 +4,7 @@ import { validate } from '../middleware/validate.js';
 import { MAX_MESSAGE_LENGTH, objectIdSchema } from '../utils/validation.js';
 
 const listConversationsQuerySchema = z.object({
-  before: z.iso.datetime({ offset: true }).optional(),
+  before: z.string().trim().min(1).max(256).optional(),
   limit: z.coerce.number().int().min(1).max(50).default(20),
 });
 

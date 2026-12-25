@@ -266,7 +266,7 @@ All conversations are strictly 1-to-1 between two distinct users (`pairKey` uniq
 #### `GET /api/v1/conversations?before=<cursor>&limit=<limit>`
 - **Auth**: Bearer access token
 - **Query Params**:
-  - `before`: optional ISO timestamp or opaque cursor from `nextCursor`
+  - `before`: optional opaque cursor from `nextCursor`
   - `limit`: optional integer `1..50`, default `20`
 - **Response `200`**:
 ```json

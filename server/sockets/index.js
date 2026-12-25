@@ -130,9 +130,20 @@ export function initSocketServer(httpServer, env, deps) {
     }
   });
 
-  async function broadcastPresence(userId, isOnline, lastSeen) {
+  /** @type {Map<string, number>} */
+  const presenceEpoch = new Map();
+
+  async function broadcastPresence(userId, isOnline, lastSeen, epoch) {
     try {
       const partnerIds = await conversationService.getPartnerIds(userId);
+      // Abort if presence state or epoch changed while awaiting partner lookup.
+      if (
+        presenceEpoch.get(userId) !== epoch ||
+        presence.isOnline(userId) !== isOnline
+      ) {
+        return;
+      }
+
       const payload = {
         userId,
         isOnline,
@@ -145,17 +156,28 @@ export function initSocketServer(httpServer, env, deps) {
       if (env.nodeEnv !== 'test') {
         console.error('Failed to broadcast presence update:', err);
       }
+    } finally {
+      if (
+        !isOnline &&
+        presenceEpoch.get(userId) === epoch &&
+        !presence.isOnline(userId)
+      ) {
+        presenceEpoch.delete(userId);
+      }
     }
   }
 
-  io.on('connection', async (socket) => {
+  io.on('connection', (socket) => {
     const userId = socket.data.userId;
     const userRoom = `user:${userId}`;
     socket.join(userRoom);
 
     const becameOnline = presence.addSocket(userId, socket.id);
+    const onlineEpoch = becameOnline
+      ? (presenceEpoch.get(userId) ?? 0) + 1
+      : null;
     if (becameOnline) {
-      await broadcastPresence(userId, true, new Date());
+      presenceEpoch.set(userId, onlineEpoch);
     }
 
     socket.on(
@@ -301,6 +323,8 @@ export function initSocketServer(httpServer, env, deps) {
       socketRateLimiter.clearSocket(socket.id);
       const becameOffline = presence.removeSocket(userId, socket.id);
       if (becameOffline) {
+        const offlineEpoch = (presenceEpoch.get(userId) ?? 0) + 1;
+        presenceEpoch.set(userId, offlineEpoch);
         const lastSeen = new Date();
         try {
           await UserModel.findByIdAndUpdate(userId, { $set: { lastSeen } });
@@ -309,9 +333,14 @@ export function initSocketServer(httpServer, env, deps) {
             console.error('Failed to update lastSeen on disconnect:', err);
           }
         }
-        await broadcastPresence(userId, false, lastSeen);
+        await broadcastPresence(userId, false, lastSeen, offlineEpoch);
       }
     });
+
+    // Trigger online broadcast only after all listeners (including disconnect) are attached.
+    if (becameOnline) {
+      void broadcastPresence(userId, true, new Date(), onlineEpoch);
+    }
   });
 
   return { io, presence };

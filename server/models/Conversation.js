@@ -49,6 +49,11 @@ const conversationSchema = new mongoose.Schema(
   },
 );
 
-conversationSchema.index({ participants: 1, lastMessageAt: -1, updatedAt: -1 });
+conversationSchema.index({
+  participants: 1,
+  lastMessageAt: -1,
+  updatedAt: -1,
+  _id: -1,
+});
 
 export const Conversation = mongoose.model('Conversation', conversationSchema);

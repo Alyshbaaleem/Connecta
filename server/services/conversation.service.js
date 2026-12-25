@@ -1,9 +1,49 @@
 import mongoose from 'mongoose';
+import { z } from 'zod';
 import { buildPairKey, Conversation } from '../models/Conversation.js';
 import { Message } from '../models/Message.js';
 import { User } from '../models/User.js';
 import { AppError } from '../utils/AppError.js';
+import { objectIdSchema } from '../utils/validation.js';
 import { toPublicUser } from './user.service.js';
+
+const conversationCursorSchema = z.object({
+  l: z.iso.datetime({ offset: true }).nullable(),
+  u: z.iso.datetime({ offset: true }),
+  i: objectIdSchema,
+});
+
+function toIsoDate(value) {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function encodeConversationCursor(conv) {
+  const payload = {
+    l: conv.lastMessageAt ? toIsoDate(conv.lastMessageAt) : null,
+    u: toIsoDate(conv.updatedAt),
+    i: String(conv._id ?? conv.id),
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function decodeConversationCursor(cursor) {
+  try {
+    const raw = Buffer.from(cursor, 'base64url').toString('utf8');
+    const parsed = conversationCursorSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) {
+      throw new Error('Invalid cursor shape');
+    }
+    return {
+      lastMessageAt: parsed.data.l ? new Date(parsed.data.l) : null,
+      updatedAt: new Date(parsed.data.u),
+      id: parsed.data.i,
+    };
+  } catch {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Invalid pagination cursor', [
+      { field: 'before', message: 'Invalid cursor' },
+    ]);
+  }
+}
 
 /**
  * Verify that userId belongs to the conversation and return the other participant's ID.
@@ -189,23 +229,47 @@ export function createConversationService(deps = {}) {
     async listConversations({ currentUserId, before, limit = 20 }) {
       const query = { participants: currentUserId };
       if (before) {
-        const cursorDate = new Date(before);
-        query.$or = [
-          { lastMessageAt: { $lt: cursorDate } },
-          { lastMessageAt: null, updatedAt: { $lt: cursorDate } },
-        ];
+        const cursor = decodeConversationCursor(before);
+        const cursorId = mongoose.isValidObjectId(cursor.id)
+          ? new mongoose.Types.ObjectId(cursor.id)
+          : cursor.id;
+
+        if (cursor.lastMessageAt !== null) {
+          query.$or = [
+            { lastMessageAt: { $lt: cursor.lastMessageAt } },
+            {
+              lastMessageAt: cursor.lastMessageAt,
+              updatedAt: { $lt: cursor.updatedAt },
+            },
+            {
+              lastMessageAt: cursor.lastMessageAt,
+              updatedAt: cursor.updatedAt,
+              _id: { $lt: cursorId },
+            },
+            { lastMessageAt: null },
+          ];
+        } else {
+          query.$or = [
+            { lastMessageAt: null, updatedAt: { $lt: cursor.updatedAt } },
+            {
+              lastMessageAt: null,
+              updatedAt: cursor.updatedAt,
+              _id: { $lt: cursorId },
+            },
+          ];
+        }
       }
 
       const rows = await ConversationModel.find(query)
-        .sort({ lastMessageAt: -1, updatedAt: -1 })
+        .sort({ lastMessageAt: -1, updatedAt: -1, _id: -1 })
         .limit(limit + 1);
 
       const hasMore = rows.length > limit;
       const sliced = hasMore ? rows.slice(0, limit) : rows;
       const conversations = await hydrateConversations(sliced, currentUserId);
       const nextCursor =
-        hasMore && conversations.length > 0
-          ? conversations[conversations.length - 1].updatedAt
+        hasMore && sliced.length > 0
+          ? encodeConversationCursor(sliced[sliced.length - 1])
           : null;
 
       return { conversations, nextCursor, hasMore };

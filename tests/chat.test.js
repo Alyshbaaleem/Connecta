@@ -20,8 +20,21 @@ function createInMemoryChatStore() {
   const conversations = [];
   const messages = [];
   let failNextMessageCreate = false;
+  let conversationFindDelayMs = 0;
 
-  function makeQueryChain(getRows) {
+  function compareSortField(aVal, bVal, dir) {
+    if (aVal === null && bVal === null) return 0;
+    if (aVal === null) return dir === -1 ? 1 : -1;
+    if (bVal === null) return dir === -1 ? -1 : 1;
+
+    const av = aVal instanceof Date ? aVal.getTime() : String(aVal ?? '');
+    const bv = bVal instanceof Date ? bVal.getTime() : String(bVal ?? '');
+    if (av < bv) return dir === -1 ? 1 : -1;
+    if (av > bv) return dir === -1 ? -1 : 1;
+    return 0;
+  }
+
+  function makeQueryChain(getRows, getDelayMs = () => 0) {
     let sortSpec = null;
     let limitCount = null;
     const chain = {
@@ -36,24 +49,30 @@ function createInMemoryChatStore() {
       select() {
         return chain;
       },
-      then(resolve, reject) {
-        let rows = [...getRows()];
-        if (sortSpec) {
-          const entries = Object.entries(sortSpec);
-          rows.sort((a, b) => {
-            for (const [key, dir] of entries) {
-              const av = a[key] instanceof Date ? a[key].getTime() : String(a[key] ?? '');
-              const bv = b[key] instanceof Date ? b[key].getTime() : String(b[key] ?? '');
-              if (av < bv) return dir === -1 ? 1 : -1;
-              if (av > bv) return dir === -1 ? -1 : 1;
-            }
-            return 0;
-          });
+      async then(resolve, reject) {
+        try {
+          const delay = getDelayMs();
+          if (delay > 0) {
+            await new Promise((r) => setTimeout(r, delay));
+          }
+          let rows = [...getRows()];
+          if (sortSpec) {
+            const entries = Object.entries(sortSpec);
+            rows.sort((a, b) => {
+              for (const [key, dir] of entries) {
+                const cmp = compareSortField(a[key] ?? null, b[key] ?? null, dir);
+                if (cmp !== 0) return cmp;
+              }
+              return 0;
+            });
+          }
+          if (limitCount !== null) {
+            rows = rows.slice(0, limitCount);
+          }
+          resolve(rows);
+        } catch (err) {
+          reject(err);
         }
-        if (limitCount !== null) {
-          rows = rows.slice(0, limitCount);
-        }
-        return Promise.resolve(rows).then(resolve, reject);
       },
     };
     return chain;
@@ -71,17 +90,30 @@ function createInMemoryChatStore() {
         if ('$ne' in cond && String(val) === String(cond.$ne)) return false;
         if ('$in' in cond && !cond.$in.some((item) => String(item) === String(val))) return false;
         if ('$lt' in cond) {
-          const cmp = cond.$lt instanceof Date ? val < cond.$lt : String(val) < String(cond.$lt);
+          const cmp =
+            cond.$lt instanceof Date
+              ? val instanceof Date && val.getTime() < cond.$lt.getTime()
+              : String(val) < String(cond.$lt);
           if (!cmp) return false;
         }
         if ('$lte' in cond) {
-          const cmp = cond.$lte instanceof Date ? val <= cond.$lte : String(val) <= String(cond.$lte);
+          const cmp =
+            cond.$lte instanceof Date
+              ? val instanceof Date && val.getTime() <= cond.$lte.getTime()
+              : String(val) <= String(cond.$lte);
           if (!cmp) return false;
         }
         if ('$gt' in cond) {
-          const cmp = cond.$gt instanceof Date ? val > cond.$gt : String(val) > String(cond.$gt);
+          const cmp =
+            cond.$gt instanceof Date
+              ? val instanceof Date && val.getTime() > cond.$gt.getTime()
+              : String(val) > String(cond.$gt);
           if (!cmp) return false;
         }
+      } else if (cond instanceof Date) {
+        if (!(val instanceof Date) || val.getTime() !== cond.getTime()) return false;
+      } else if (cond === null) {
+        if (val !== null && val !== undefined) return false;
       } else if (cond instanceof RegExp) {
         if (!cond.test(String(val ?? ''))) return false;
       } else if (Array.isArray(val)) {
@@ -224,9 +256,20 @@ function createInMemoryChatStore() {
       return { ...found };
     },
     find(query) {
-      return makeQueryChain(() =>
-        conversations.filter((c) => matchCondition(c, query)).map((c) => ({ ...c })),
+      return makeQueryChain(
+        () => conversations.filter((c) => matchCondition(c, query)).map((c) => ({ ...c })),
+        () => conversationFindDelayMs,
       );
+    },
+    _setTimestamps(id, { lastMessageAt, updatedAt }) {
+      const found = conversations.find((c) => String(c._id) === String(id));
+      if (found) {
+        if (lastMessageAt !== undefined) found.lastMessageAt = lastMessageAt;
+        if (updatedAt !== undefined) found.updatedAt = updatedAt;
+      }
+    },
+    _setFindDelay(ms) {
+      conversationFindDelayMs = ms;
     },
   };
 
@@ -314,6 +357,7 @@ function createInMemoryChatStore() {
     conversations.length = 0;
     messages.length = 0;
     failNextMessageCreate = false;
+    conversationFindDelayMs = 0;
     msgSeq = 1;
   }
 
@@ -698,5 +742,171 @@ describe('Phase 2 & 3 Chat REST + Socket.IO', () => {
     assert.equal(syncAck.data.messages[0].content, 'Msg 2');
     // Must remain 'sent' until Bob explicitly confirms delivery
     assert.equal(syncAck.data.messages[0].status, 'sent');
+  });
+
+  it('handles immediate message:send on connect and prevents stale online broadcast when getPartnerIds is slow', async () => {
+    const alice = await signupUser('Alice', 'alice_01', 'alice@example.com');
+    const bob = await signupUser('Bob', 'bob_02', 'bob@example.com');
+
+    const convRes = await fetch(`${baseUrl}/api/v1/conversations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({ participantId: bob.user.id }),
+    });
+    const convId = (await convRes.json()).data.conversation.id;
+
+    const bobSocket = await connectSocket(baseUrl, bob.token);
+    openSockets.push(bobSocket);
+
+    const bobPresenceEvents = [];
+    bobSocket.on('presence:update', (p) => bobPresenceEvents.push(p));
+
+    // Artificially slow getPartnerIds so broadcastPresence is still pending on connect
+    store.ConversationModel._setFindDelay(120);
+
+    // 1. Emit message:send immediately inside the connect callback without waiting
+    const bobMsgPromise = waitForEvent(bobSocket, 'message:new');
+    const aliceSocket = createClient(baseUrl, {
+      auth: { token: alice.token },
+      transports: ['websocket'],
+      reconnection: false,
+    });
+    openSockets.push(aliceSocket);
+
+    const immediateAck = await new Promise((resolve, reject) => {
+      aliceSocket.once('connect', () => {
+        aliceSocket.emit(
+          'message:send',
+          {
+            conversationId: convId,
+            clientId: 'immediate-on-connect',
+            content: 'Instant message',
+          },
+          resolve,
+        );
+      });
+      aliceSocket.once('connect_error', reject);
+    });
+
+    assert.equal(immediateAck.ok, true);
+    assert.equal(immediateAck.data.message.content, 'Instant message');
+    const receivedByBob = await bobMsgPromise;
+    assert.equal(receivedByBob.message.id, immediateAck.data.message.id);
+
+    // Wait for slow online broadcast, then verify fast disconnect never leaves stale online
+    await new Promise((r) => setTimeout(r, 150));
+    aliceSocket.disconnect();
+    await new Promise((r) => setTimeout(r, 160));
+    bobPresenceEvents.length = 0;
+
+    // 2. Fast connect -> disconnect before slow getPartnerIds resolves
+    const fastSocket = createClient(baseUrl, {
+      auth: { token: alice.token },
+      transports: ['websocket'],
+      reconnection: false,
+    });
+    await new Promise((resolve, reject) => {
+      fastSocket.once('connect', () => {
+        fastSocket.disconnect();
+        resolve();
+      });
+      fastSocket.once('connect_error', reject);
+    });
+
+    await new Promise((r) => setTimeout(r, 300));
+    // Must not end with a stale isOnline: true after disconnect
+    const lastEvent = bobPresenceEvents[bobPresenceEvents.length - 1];
+    if (lastEvent) {
+      assert.equal(lastEvent.isOnline, false);
+    }
+    assert.equal(
+      bobPresenceEvents.some((e) => e.isOnline === true),
+      false,
+    );
+  });
+
+  it('paginates conversations consistently without skipping lastMessageAt = null or tied timestamps', async () => {
+    const alice = await signupUser('Alice', 'alice_01', 'alice@example.com');
+    const bob = await signupUser('Bob', 'bob_02', 'bob@example.com');
+    const carol = await signupUser('Carol', 'carol_03', 'carol@example.com');
+    const dave = await signupUser('Dave', 'dave_04', 'dave@example.com');
+    const erin = await signupUser('Erin', 'erin_05', 'erin@example.com');
+
+    async function createConv(participantId) {
+      const res = await fetch(`${baseUrl}/api/v1/conversations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${alice.token}`,
+        },
+        body: JSON.stringify({ participantId }),
+      });
+      return (await res.json()).data.conversation.id;
+    }
+
+    const c1 = await createConv(bob.user.id);
+    const c2 = await createConv(carol.user.id);
+    const c3 = await createConv(dave.user.id);
+    const c4 = await createConv(erin.user.id);
+
+    // c1 & c2 share identical lastMessageAt (tie), while c3 & c4 have lastMessageAt = null
+    // with newer updatedAt than c1/c2 (which previously caused c3/c4 to be skipped).
+    const tMessaged = new Date('2026-12-25T10:00:00.000Z');
+    store.ConversationModel._setTimestamps(c1, {
+      lastMessageAt: tMessaged,
+      updatedAt: tMessaged,
+    });
+    store.ConversationModel._setTimestamps(c2, {
+      lastMessageAt: tMessaged,
+      updatedAt: tMessaged,
+    });
+    store.ConversationModel._setTimestamps(c3, {
+      lastMessageAt: null,
+      updatedAt: new Date('2026-12-25T12:00:00.000Z'),
+    });
+    store.ConversationModel._setTimestamps(c4, {
+      lastMessageAt: null,
+      updatedAt: new Date('2026-12-25T11:00:00.000Z'),
+    });
+
+    const collectedIds = [];
+    let cursor = null;
+    let pages = 0;
+
+    do {
+      const url = cursor
+        ? `${baseUrl}/api/v1/conversations?limit=1&before=${encodeURIComponent(cursor)}`
+        : `${baseUrl}/api/v1/conversations?limit=1`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${alice.token}` },
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.data.conversations.length, 1);
+      collectedIds.push(body.data.conversations[0].id);
+      cursor = body.data.nextCursor;
+      pages += 1;
+      if (!body.data.hasMore) {
+        assert.equal(cursor, null);
+      }
+    } while (cursor);
+
+    assert.equal(pages, 4);
+    assert.equal(new Set(collectedIds).size, 4);
+    assert.deepEqual(new Set(collectedIds), new Set([c1, c2, c3, c4]));
+    // Messaged conversations appear before null-lastMessageAt ones; c3 (12:00) before c4 (11:00)
+    assert.equal(collectedIds[2], c3);
+    assert.equal(collectedIds[3], c4);
+
+    // Invalid cursor must return 400 VALIDATION_ERROR
+    const badCursorRes = await fetch(
+      `${baseUrl}/api/v1/conversations?before=not-a-valid-cursor`,
+      { headers: { Authorization: `Bearer ${alice.token}` } },
+    );
+    assert.equal(badCursorRes.status, 400);
+    assert.equal((await badCursorRes.json()).error.code, 'VALIDATION_ERROR');
   });
 });
