@@ -347,7 +347,7 @@ Message object shape:
   "id": "676d...",
   "conversationId": "676c...",
   "senderId": "676a...",
-  "clientMessageId": "550e8400-e29b-41d4-a716-446655440000",
+  "clientId": "550e8400-e29b-41d4-a716-446655440000",
   "content": "Hello Bob",
   "status": "sent",
   "deliveredAt": null,
@@ -356,7 +356,7 @@ Message object shape:
 }
 ```
 - `status`: `"sent" | "delivered" | "read"`
-- `clientMessageId`: Client-generated UUID/string (`1..64` chars) used to deduplicate IndexedDB retries and Socket/REST fallback sends.
+- `clientId`: Client-generated UUID/string (`1..64` chars) paired with `senderId` (`unique: { senderId, clientId }`) to deduplicate IndexedDB retries and Socket/REST fallback sends.
 
 #### `GET /api/v1/conversations/:conversationId/messages?before=<messageId>&limit=<limit>`
 - **Auth**: Bearer access token (must be a participant)
@@ -384,12 +384,12 @@ REST fallback for sending a message when WebSocket is unavailable.
 - **Request Body**:
 ```json
 {
-  "clientMessageId": "550e8400-e29b-41d4-a716-446655440000",
+  "clientId": "550e8400-e29b-41d4-a716-446655440000",
   "content": "Hello Bob"
 }
 ```
   - `content`: trimmed non-empty string, `1..4000` chars
-- **Response `201` (new) or `200` (idempotent duplicate of same `clientMessageId`)**:
+- **Response `201` (new) or `200` (idempotent duplicate of same `clientId`)**:
 ```json
 {
   "ok": true,
@@ -398,7 +398,7 @@ REST fallback for sending a message when WebSocket is unavailable.
       "id": "676d...",
       "conversationId": "676c...",
       "senderId": "676a...",
-      "clientMessageId": "550e8400-e29b-41d4-a716-446655440000",
+      "clientId": "550e8400-e29b-41d4-a716-446655440000",
       "content": "Hello Bob",
       "status": "sent",
       "deliveredAt": null,
@@ -456,15 +456,16 @@ Every Client -> Server event requiring persistence accepts an optional Socket.IO
 ```json
 {
   "conversationId": "676c...",
-  "clientMessageId": "550e8400-e29b-41d4-a716-446655440000",
+  "clientId": "550e8400-e29b-41d4-a716-446655440000",
   "content": "Hello Bob"
 }
 ```
 - **Ack**: `{ "ok": true, "data": { "message": { ... } } }`
+- **Behavior**: Saves to MongoDB before emitting; deduplicates by `(senderId, clientId)`.
 - **Broadcast**: Emits `message:new` to `user:<recipientId>` and sender's other active sockets (`user:<senderId>`).
 
 #### `message:delivered`
-Sent by recipient client upon receiving `message:new` or syncing missed messages.
+Sent by recipient client **only after** persisting `message:new` or synced messages locally.
 - **Payload**:
 ```json
 {
@@ -477,6 +478,7 @@ Sent by recipient client upon receiving `message:new` or syncing missed messages
 - **Broadcast**: Emits `message:status` to `user:<senderId>`.
 
 #### `message:read`
+Sent by recipient client **only when** the conversation is actively opened.
 - **Payload**:
 ```json
 {
@@ -485,7 +487,31 @@ Sent by recipient client upon receiving `message:new` or syncing missed messages
 }
 ```
 - **Ack**: `{ "ok": true, "data": { "updatedCount": 3, "readAt": "2026-12-25T14:01:00.000Z" } }`
-- **Broadcast**: Emits `message:status` to `user:<senderId>`.
+- **Broadcast**: Emits `message:status` to `user:<senderId>` and caller's other active tabs (`user:<userId>`).
+
+#### `messages:sync`
+Fetches missed messages across all of the authenticated user's conversations after reconnect. Does **not** auto-mark `"delivered"`; the client should emit `message:delivered` after saving received messages to IndexedDB.
+- **Payload**:
+```json
+{
+  "after": "676d...",
+  "afterTimestamp": "2026-12-25T14:00:00.000Z",
+  "limit": 100
+}
+```
+  - `after`: optional last-known message ObjectId (`after` and `afterTimestamp` are mutually exclusive; if both omitted, returns undelivered incoming `"sent"` messages).
+  - `limit`: optional integer `1..200`, default `100`.
+- **Ack**:
+```json
+{
+  "ok": true,
+  "data": {
+    "messages": [],
+    "hasMore": false,
+    "syncedAt": "2026-12-25T14:05:00.000Z"
+  }
+}
+```
 
 #### `typing:start` / `typing:stop`
 - **Payload**:
@@ -506,7 +532,7 @@ Sent by recipient client upon receiving `message:new` or syncing missed messages
     "id": "676d...",
     "conversationId": "676c...",
     "senderId": "676a...",
-    "clientMessageId": "550e8400-e29b-41d4-a716-446655440000",
+    "clientId": "550e8400-e29b-41d4-a716-446655440000",
     "content": "Hello Bob",
     "status": "sent",
     "deliveredAt": null,
@@ -540,7 +566,7 @@ Sent by recipient client upon receiving `message:new` or syncing missed messages
 ```
 
 #### `presence:update`
-Emitted when a user transitions between `0 -> 1` active sockets (`isOnline: true`) or `1 -> 0` active sockets (`isOnline: false`).
+Emitted **only to participants who share an existing conversation** with the user when they transition between `0 -> 1` active sockets (`isOnline: true`) or `1 -> 0` active sockets (`isOnline: false`).
 ```json
 {
   "userId": "676b...",

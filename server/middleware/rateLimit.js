@@ -41,5 +41,10 @@ export function createDefaultRateLimiters(overrides = {}) {
       limit: refreshLimit,
       message: 'Too many session requests, please try again later',
     }),
+    messageRateLimiter: createRateLimiter({
+      windowMs: overrides.messageWindowMs ?? 60 * 1000,
+      limit: overrides.messageLimit ?? 60,
+      message: 'Too many messages sent, please slow down',
+    }),
   };
 }
