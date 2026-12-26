@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sign in — Connecta</title>
+    <link rel="stylesheet" href="/css/tokens.css" />
+    <link rel="stylesheet" href="/css/base.css" />
+    <link rel="stylesheet" href="/css/auth.css" />
+  </head>
+  <body>
+    <main class="auth-page">
+      <section class="auth-card" aria-labelledby="login-heading">
+        <header class="auth-header">
+          <a class="brand-mark" href="/">
+            <span class="brand-badge" aria-hidden="true">C</span>
+            <span>Connecta</span>
+          </a>
+          <h1 id="login-heading" class="auth-title">Sign in</h1>
+          <p class="auth-subtitle">Private 1-to-1 messaging. Enter your credentials to continue.</p>
+        </header>
+
+        <div id="auth-alert" class="alert alert-error" role="alert" hidden></div>
+
+        <form id="login-form" class="auth-form">
+          <div class="field">
+            <label class="field-label" for="identifier">Username or email</label>
+            <input
+              class="field-input"
+              type="text"
+              id="identifier"
+              name="identifier"
+              required
+              maxlength="254"
+              autocomplete="username"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
+              enterkeyhint="next"
+              data-error="identifier-error"
+            />
+            <div id="identifier-error" class="error-msg">
+              Please enter your username or email address.
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="password">Password</label>
+            <div class="password-wrapper">
+              <input
+                class="field-input"
+                type="password"
+                id="password"
+                name="password"
+                required
+                maxlength="128"
+                autocomplete="current-password"
+                enterkeyhint="done"
+                data-error="password-error"
+              />
+              <button
+                type="button"
+                id="toggle-password"
+                class="password-toggle"
+                aria-label="Show password"
+                aria-pressed="false"
+              >
+                Show
+              </button>
+            </div>
+            <div id="password-error" class="error-msg">
+              Please enter your password.
+            </div>
+          </div>
+
+          <button id="login-submit" class="btn btn-primary btn-block" type="submit">
+            Sign in
+          </button>
+        </form>
+
+        <footer class="auth-footer">
+          <p>
+            New to Connecta?
+            <a href="/signup.html">Create an account</a>
+          </p>
+        </footer>
+      </section>
+    </main>
+
+    <script type="module" src="/js/login.js"></script>
+  </body>
+</html>

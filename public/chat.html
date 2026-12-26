@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Chat — Connecta</title>
+    <link rel="stylesheet" href="/css/tokens.css" />
+    <link rel="stylesheet" href="/css/base.css" />
+    <link rel="stylesheet" href="/css/chat.css" />
+  </head>
+  <body>
+    <div id="chat-loading" class="chat-loading" role="status" aria-live="polite">
+      <div>
+        <p id="loading-message">Verifying your session...</p>
+        <div id="loading-actions" hidden>
+          <button id="retry-session-btn" class="btn btn-primary" type="button">Retry</button>
+          <a class="btn btn-secondary" href="/login.html">Sign in</a>
+        </div>
+      </div>
+    </div>
+
+    <div id="chat-app" class="chat-app" hidden>
+      <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+      <aside id="chat-sidebar" class="chat-sidebar" aria-label="Conversations">
+        <div class="sidebar-header">
+          <a class="brand-mark" href="/chat.html">
+            <span class="brand-badge" aria-hidden="true">C</span>
+            <span>Connecta</span>
+          </a>
+          <button
+            id="sidebar-close"
+            class="btn btn-ghost sidebar-close"
+            type="button"
+            aria-label="Close navigation menu"
+          >
+            Close
+          </button>
+        </div>
+
+        <div class="sidebar-search">
+          <label class="visually-hidden" for="conversation-search-placeholder">
+            Search users (available in Phase 2)
+          </label>
+          <input
+            id="conversation-search-placeholder"
+            class="sidebar-search-input"
+            type="search"
+            placeholder="User search coming in Phase 2"
+            disabled
+          />
+        </div>
+
+        <div class="sidebar-conversations">
+          <div class="empty-conversations">
+            <p class="empty-conversations-title">No conversations loaded</p>
+            <p class="empty-conversations-text">
+              Conversation list and user search will be connected in Phase 2.
+            </p>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="user-summary">
+            <div id="user-avatar" class="user-avatar" aria-hidden="true">?</div>
+            <div class="user-meta">
+              <p id="user-name" class="user-name"></p>
+              <p id="user-handle" class="user-handle"></p>
+            </div>
+          </div>
+          <button id="sidebar-logout-btn" class="btn btn-secondary" type="button">
+            Sign out
+          </button>
+        </div>
+      </aside>
+
+      <main class="chat-main">
+        <header class="chat-topbar">
+          <div class="topbar-left">
+            <button
+              id="sidebar-toggle"
+              class="btn btn-secondary sidebar-toggle"
+              type="button"
+              aria-controls="chat-sidebar"
+              aria-expanded="false"
+            >
+              Menu
+            </button>
+            <h1 class="topbar-title">Workspace</h1>
+          </div>
+          <div class="topbar-actions">
+            <span class="session-pill">Session active</span>
+            <button id="topbar-logout-btn" class="btn btn-ghost" type="button">
+              Sign out
+            </button>
+          </div>
+        </header>
+
+        <section class="chat-stage" aria-labelledby="welcome-heading">
+          <div class="welcome-panel">
+            <h2 id="welcome-heading" class="welcome-title">
+              Welcome, <span id="welcome-name"></span>
+            </h2>
+            <p class="welcome-subtitle">
+              Your session is protected with an in-memory access token and an HttpOnly rotating refresh cookie.
+            </p>
+
+            <div id="session-status-alert" class="alert alert-success" role="status" hidden></div>
+
+            <dl class="account-details">
+              <div class="detail-row">
+                <dt>Display name</dt>
+                <dd id="detail-name"></dd>
+              </div>
+              <div class="detail-row">
+                <dt>Username</dt>
+                <dd id="detail-username"></dd>
+              </div>
+              <div class="detail-row">
+                <dt>Email</dt>
+                <dd id="detail-email"></dd>
+              </div>
+              <div class="detail-row">
+                <dt>Member since</dt>
+                <dd id="detail-joined"></dd>
+              </div>
+            </dl>
+
+            <div class="panel-actions">
+              <button id="refresh-session-btn" class="btn btn-secondary" type="button">
+                Refresh session token
+              </button>
+              <button id="panel-logout-btn" class="btn btn-primary" type="button">
+                Sign out
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/js/chat.js"></script>
+  </body>
+</html>
