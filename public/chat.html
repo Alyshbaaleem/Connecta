@@ -12,7 +12,7 @@
     <div id="chat-loading" class="chat-loading" role="status" aria-live="polite">
       <div>
         <p id="loading-message">Verifying your session...</p>
-        <div id="loading-actions" hidden>
+        <div id="loading-actions" class="loading-actions" hidden>
           <button id="retry-session-btn" class="btn btn-primary" type="button">Retry</button>
           <a class="btn btn-secondary" href="/login.html">Sign in</a>
         </div>
@@ -22,7 +22,7 @@
     <div id="chat-app" class="chat-app" hidden>
       <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
 
-      <aside id="chat-sidebar" class="chat-sidebar" aria-label="Conversations">
+      <aside id="chat-sidebar" class="chat-sidebar" aria-label="Conversations and search">
         <div class="sidebar-header">
           <a class="brand-mark" href="/chat.html">
             <span class="brand-badge" aria-hidden="true">C</span>
@@ -30,7 +30,7 @@
           </a>
           <button
             id="sidebar-close"
-            class="btn btn-ghost sidebar-close"
+            class="btn btn-ghost btn-compact sidebar-close"
             type="button"
             aria-label="Close navigation menu"
           >
@@ -39,26 +39,110 @@
         </div>
 
         <div class="sidebar-search">
-          <label class="visually-hidden" for="conversation-search-placeholder">
-            Search users (available in Phase 2)
-          </label>
-          <input
-            id="conversation-search-placeholder"
-            class="sidebar-search-input"
-            type="search"
-            placeholder="User search coming in Phase 2"
-            disabled
-          />
+          <label class="visually-hidden" for="user-search-input">Search users</label>
+          <div class="search-input-wrap">
+            <input
+              id="user-search-input"
+              class="sidebar-search-input"
+              type="search"
+              maxlength="30"
+              autocomplete="off"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
+              enterkeyhint="search"
+              placeholder="Search users (name or @username)..."
+            />
+            <button
+              id="user-search-clear"
+              class="search-clear-btn"
+              type="button"
+              aria-label="Clear search"
+              hidden
+            >
+              Clear
+            </button>
+          </div>
+          <p id="user-search-hint" class="search-hint" hidden></p>
         </div>
 
-        <div class="sidebar-conversations">
-          <div class="empty-conversations">
-            <p class="empty-conversations-title">No conversations loaded</p>
-            <p class="empty-conversations-text">
-              Conversation list and user search will be connected in Phase 2.
-            </p>
+        <section
+          id="user-search-panel"
+          class="search-results-panel"
+          aria-label="User search results"
+          hidden
+        >
+          <div class="sidebar-section-header">
+            <h2 class="sidebar-section-title">People</h2>
+            <button id="user-search-close" class="btn btn-ghost btn-compact" type="button">
+              Done
+            </button>
           </div>
-        </div>
+
+          <div id="search-loading" class="state-box" role="status" hidden>
+            <p>Searching users...</p>
+          </div>
+
+          <div id="search-error" class="state-box state-box-error" role="alert" hidden>
+            <p id="search-error-text"></p>
+            <div class="state-box-actions">
+              <button id="retry-search-btn" class="btn btn-secondary btn-compact" type="button">
+                Retry
+              </button>
+            </div>
+          </div>
+
+          <div id="search-empty" class="state-box" hidden>
+            <p id="search-empty-text">No matching users found.</p>
+          </div>
+
+          <ul id="user-search-results" class="item-list"></ul>
+        </section>
+
+        <section class="sidebar-conversations" aria-label="Conversations">
+          <div class="sidebar-section-header">
+            <h2 class="sidebar-section-title">Conversations</h2>
+            <button
+              id="refresh-conversations-btn"
+              class="btn btn-ghost btn-compact"
+              type="button"
+            >
+              Refresh
+            </button>
+          </div>
+
+          <div id="conversations-loading" class="state-box" role="status" hidden>
+            <p>Loading conversations...</p>
+          </div>
+
+          <div id="conversations-error" class="state-box state-box-error" role="alert" hidden>
+            <p id="conversations-error-text"></p>
+            <div class="state-box-actions">
+              <button id="retry-conversations-btn" class="btn btn-secondary btn-compact" type="button">
+                Retry
+              </button>
+            </div>
+          </div>
+
+          <div id="conversations-empty" class="state-box" hidden>
+            <p>No conversations yet. Search for a user above to start a private chat.</p>
+          </div>
+
+          <ul id="conversation-list" class="item-list"></ul>
+
+          <div id="conversations-more-wrap" class="pagination-wrap" hidden>
+            <div id="conversations-more-error" class="state-box state-box-error" role="alert" hidden>
+              <p id="conversations-more-error-text"></p>
+            </div>
+            <button
+              id="load-more-conversations-btn"
+              class="btn btn-secondary btn-compact btn-block"
+              type="button"
+            >
+              Load older conversations
+            </button>
+          </div>
+        </section>
 
         <div class="sidebar-footer">
           <div class="user-summary">
@@ -68,7 +152,7 @@
               <p id="user-handle" class="user-handle"></p>
             </div>
           </div>
-          <button id="sidebar-logout-btn" class="btn btn-secondary" type="button">
+          <button id="sidebar-logout-btn" class="btn btn-secondary btn-compact" type="button">
             Sign out
           </button>
         </div>
@@ -84,25 +168,38 @@
               aria-controls="chat-sidebar"
               aria-expanded="false"
             >
-              Menu
+              Chats
             </button>
-            <h1 class="topbar-title">Workspace</h1>
+
+            <h1 id="workspace-title" class="topbar-title">Connecta</h1>
+
+            <div id="active-peer" class="active-peer" hidden>
+              <div class="avatar-wrap">
+                <div id="active-peer-avatar" class="user-avatar" aria-hidden="true">?</div>
+                <span id="active-peer-dot" class="online-dot" aria-hidden="true"></span>
+              </div>
+              <div class="active-peer-meta">
+                <h1 id="active-peer-name" class="active-peer-name"></h1>
+                <p id="active-peer-status" class="active-peer-status"></p>
+              </div>
+            </div>
           </div>
+
           <div class="topbar-actions">
             <span class="session-pill">Session active</span>
-            <button id="topbar-logout-btn" class="btn btn-ghost" type="button">
+            <button id="topbar-logout-btn" class="btn btn-ghost btn-compact" type="button">
               Sign out
             </button>
           </div>
         </header>
 
-        <section class="chat-stage" aria-labelledby="welcome-heading">
+        <section id="chat-empty-stage" class="chat-empty-stage" aria-labelledby="welcome-heading">
           <div class="welcome-panel">
             <h2 id="welcome-heading" class="welcome-title">
               Welcome, <span id="welcome-name"></span>
             </h2>
             <p class="welcome-subtitle">
-              Your session is protected with an in-memory access token and an HttpOnly rotating refresh cookie.
+              Select a conversation from the sidebar or search for a user to view your chat history.
             </p>
 
             <div id="session-status-alert" class="alert alert-success" role="status" hidden></div>
@@ -127,13 +224,78 @@
             </dl>
 
             <div class="panel-actions">
+              <button
+                id="mobile-open-drawer-btn"
+                class="btn btn-primary mobile-open-drawer-btn"
+                type="button"
+              >
+                Open chats &amp; search
+              </button>
               <button id="refresh-session-btn" class="btn btn-secondary" type="button">
                 Refresh session token
               </button>
-              <button id="panel-logout-btn" class="btn btn-primary" type="button">
-                Sign out
-              </button>
             </div>
+          </div>
+        </section>
+
+        <section id="chat-thread" class="chat-thread" aria-label="Conversation" hidden>
+          <div id="messages-viewport" class="messages-viewport" tabindex="0">
+            <div id="messages-pagination" class="messages-pagination" hidden>
+              <button
+                id="load-older-messages-btn"
+                class="btn btn-secondary btn-compact"
+                type="button"
+                hidden
+              >
+                Load older messages
+              </button>
+              <div id="messages-older-error" class="state-box state-box-error" role="alert" hidden>
+                <p id="messages-older-error-text"></p>
+                <div class="state-box-actions">
+                  <button id="retry-older-messages-btn" class="btn btn-secondary btn-compact" type="button">
+                    Retry
+                  </button>
+                </div>
+              </div>
+              <p id="messages-start-marker" class="messages-start-marker" hidden>
+                Beginning of conversation
+              </p>
+            </div>
+
+            <div id="messages-state-wrap" class="messages-state-wrap" hidden>
+              <div id="messages-loading" class="state-box" role="status" hidden>
+                <p>Loading message history...</p>
+              </div>
+
+              <div id="messages-error" class="state-box state-box-error" role="alert" hidden>
+                <p id="messages-error-text"></p>
+                <div class="state-box-actions">
+                  <button id="retry-messages-btn" class="btn btn-secondary btn-compact" type="button">
+                    Retry
+                  </button>
+                </div>
+              </div>
+
+              <div id="messages-empty" class="state-box" hidden>
+                <p>No messages in this conversation yet.</p>
+              </div>
+            </div>
+
+            <ol id="message-list" class="message-list"></ol>
+          </div>
+
+          <div class="chat-composer" aria-label="Message composer">
+            <label class="visually-hidden" for="composer-placeholder">
+              Message composer (available in Phase 3)
+            </label>
+            <input
+              id="composer-placeholder"
+              class="composer-input"
+              type="text"
+              placeholder="Real-time messaging (Socket.IO &amp; IndexedDB) coming in Phase 3"
+              disabled
+            />
+            <button class="btn btn-primary" type="button" disabled>Send</button>
           </div>
         </section>
       </main>

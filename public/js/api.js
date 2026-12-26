@@ -186,6 +186,7 @@ export async function apiFetch(path, options = {}) {
     body,
     headers = {},
     auth = true,
+    signal,
     _retried = false,
   } = options;
 
@@ -193,6 +194,9 @@ export async function apiFetch(path, options = {}) {
   if (auth) {
     if (!accessToken) {
       await refreshAccessToken();
+    }
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
     tokenUsed = accessToken;
   }
@@ -213,6 +217,7 @@ export async function apiFetch(path, options = {}) {
     headers: requestHeaders,
     body: serializedBody,
     credentials: 'same-origin',
+    signal,
   });
 
   if (res.status === 401 && auth && !_retried) {
@@ -226,6 +231,9 @@ export async function apiFetch(path, options = {}) {
         }
         throw err;
       }
+    }
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
     return apiFetch(path, { ...options, _retried: true });
   }
@@ -291,4 +299,53 @@ export async function logout() {
     clearSessionState();
     authChannel?.postMessage({ type: 'LOGOUT' });
   }
+}
+
+export async function searchUsers(query, { limit = 10, signal } = {}) {
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(limit),
+  });
+  return apiFetch(`/users/search?${params.toString()}`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function listConversations({ before, limit = 20, signal } = {}) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (before) {
+    params.set('before', before);
+  }
+  return apiFetch(`/conversations?${params.toString()}`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function findOrCreateConversation(participantId) {
+  return apiFetch('/conversations', {
+    method: 'POST',
+    body: { participantId },
+  });
+}
+
+export async function getConversation(conversationId, { signal } = {}) {
+  return apiFetch(`/conversations/${encodeURIComponent(conversationId)}`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function listMessages(conversationId, { before, after, limit = 30, signal } = {}) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (before) {
+    params.set('before', before);
+  } else if (after) {
+    params.set('after', after);
+  }
+  return apiFetch(`/conversations/${encodeURIComponent(conversationId)}/messages?${params.toString()}`, {
+    method: 'GET',
+    signal,
+  });
 }
