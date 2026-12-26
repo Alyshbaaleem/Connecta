@@ -1,4 +1,4 @@
-import { ApiError, login, refreshAccessToken } from './api.js';
+import { ApiError, login, onSessionChanged, refreshAccessToken } from './api.js';
 import {
   applyServerFieldErrors,
   clearAllServerFieldErrors,
@@ -35,6 +35,12 @@ function setSubmitting(busy) {
 
 initAccessibleFormValidation(form);
 initPasswordToggle(passwordInput, togglePasswordBtn);
+
+onSessionChanged((event) => {
+  if (event.type === 'LOGIN') {
+    window.location.replace('/chat.html');
+  }
+});
 
 const params = new URLSearchParams(window.location.search);
 const reason = params.get('reason');

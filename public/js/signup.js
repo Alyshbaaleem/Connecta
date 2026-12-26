@@ -1,4 +1,4 @@
-import { ApiError, refreshAccessToken, signup } from './api.js';
+import { ApiError, onSessionChanged, refreshAccessToken, signup } from './api.js';
 import {
   applyServerFieldErrors,
   clearAllServerFieldErrors,
@@ -29,6 +29,12 @@ function setSubmitting(busy) {
 
 initAccessibleFormValidation(form);
 initPasswordToggle(passwordInput, togglePasswordBtn);
+
+onSessionChanged((event) => {
+  if (event.type === 'LOGIN') {
+    window.location.replace('/chat.html');
+  }
+});
 
 // Redirect to protected chat page if a valid refresh session already exists.
 refreshAccessToken()

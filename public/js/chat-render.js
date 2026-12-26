@@ -1,9 +1,12 @@
-// Pure DOM rendering helpers for Phase 2 (textContent only, no HTML strings).
+// Pure DOM rendering helpers for Phase 3 (textContent only, no HTML strings).
 
-const STATUS_LABELS = {
-  sent: 'Sent',
-  delivered: 'Delivered',
-  read: 'Read',
+const STATUS_TICKS = {
+  queued: 'Queued',
+  sending: 'Sending...',
+  sent: '✓ Sent',
+  delivered: '✓✓ Delivered',
+  read: '✓✓ Read',
+  failed: 'Failed',
 };
 
 export function getInitial(name, fallback = '?') {
@@ -132,7 +135,7 @@ export function renderSearchResults(listEl, users, { openingUserId, onSelect }) 
 export function renderConversationList(
   listEl,
   conversations,
-  { activeConversationId, currentUserId, onSelect },
+  { activeConversationId, currentUserId, typingConversationIds, onSelect },
 ) {
   listEl.replaceChildren();
   const fragment = document.createDocumentFragment();
@@ -167,9 +170,13 @@ export function renderConversationList(
     const bottomRow = document.createElement('div');
     bottomRow.className = 'item-bottom-row';
 
+    const isTyping = typingConversationIds?.has(conv.id);
     const previewEl = document.createElement('span');
-    previewEl.className = 'item-preview';
-    if (conv.lastMessage) {
+    previewEl.className = isTyping ? 'item-preview is-typing' : 'item-preview';
+
+    if (isTyping) {
+      previewEl.textContent = 'Typing...';
+    } else if (conv.lastMessage) {
       const prefix = conv.lastMessage.senderId === currentUserId ? 'You: ' : '';
       previewEl.textContent = `${prefix}${conv.lastMessage.content}`;
     } else {
@@ -197,7 +204,12 @@ export function renderConversationList(
   listEl.append(fragment);
 }
 
-export function renderMessageList(listEl, messages, currentUserId) {
+export function renderMessageList(
+  listEl,
+  messages,
+  currentUserId,
+  { onRetryFailed, onDismissFailed } = {},
+) {
   listEl.replaceChildren();
   const fragment = document.createDocumentFragment();
   let previousDayKey = '';
@@ -213,9 +225,16 @@ export function renderMessageList(listEl, messages, currentUserId) {
     }
 
     const isOutgoing = msg.senderId === currentUserId;
+    const isFailed = msg.status === 'failed';
     const item = document.createElement('li');
-    item.className = isOutgoing ? 'message-item is-outgoing' : 'message-item is-incoming';
-    item.dataset.messageId = msg.id;
+    item.className = [
+      'message-item',
+      isOutgoing ? 'is-outgoing' : 'is-incoming',
+      isFailed ? 'is-failed' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    item.dataset.messageId = msg.id || msg.clientId;
 
     const bubble = document.createElement('div');
     bubble.className = 'message-bubble';
@@ -241,11 +260,37 @@ export function renderMessageList(listEl, messages, currentUserId) {
 
     if (isOutgoing) {
       const statusEl = document.createElement('span');
-      statusEl.textContent = STATUS_LABELS[msg.status] || msg.status;
+      statusEl.className =
+        msg.status === 'read' ? 'message-status is-read' : 'message-status';
+      statusEl.textContent = STATUS_TICKS[msg.status] || msg.status;
       metaEl.append(statusEl);
     }
 
     bubble.append(contentEl, metaEl);
+
+    if (isFailed) {
+      const errorRow = document.createElement('div');
+      errorRow.className = 'message-error-actions';
+
+      const errLabel = document.createElement('span');
+      errLabel.textContent = msg.errorMessage || 'Could not send';
+
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn btn-secondary btn-compact';
+      retryBtn.textContent = 'Retry';
+      retryBtn.addEventListener('click', () => onRetryFailed?.(msg));
+
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.className = 'btn btn-ghost btn-compact';
+      dismissBtn.textContent = 'Remove';
+      dismissBtn.addEventListener('click', () => onDismissFailed?.(msg));
+
+      errorRow.append(errLabel, retryBtn, dismissBtn);
+      bubble.append(errorRow);
+    }
+
     item.append(bubble);
     fragment.append(item);
   }

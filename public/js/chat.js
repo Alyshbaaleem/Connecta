@@ -3,9 +3,11 @@ import {
   fetchCurrentUser,
   findOrCreateConversation,
   getConversation,
+  getTokenUserId,
   listConversations,
   listMessages,
   logout,
+  onSessionChanged,
   onSessionEnded,
   refreshAccessToken,
   restoreSession,
@@ -19,11 +21,24 @@ import {
   renderMessageList,
   renderSearchResults,
 } from './chat-render.js';
+import { connectSocket, disconnectSocket, emitWithAck, isSocketConnected } from './socket.js';
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 const SEARCH_DEBOUNCE_MS = 250;
 const CONVERSATIONS_PAGE_SIZE = 20;
 const MESSAGES_PAGE_SIZE = 30;
+const MAX_MESSAGE_LENGTH = 4000;
+const TYPING_STOP_DELAY_MS = 2500;
+const TYPING_KEEPALIVE_MS = 2000;
+const TYPING_REMOTE_EXPIRE_MS = 5000;
+const STATUS_RANK = {
+  failed: 0,
+  queued: 0,
+  sending: 0,
+  sent: 1,
+  delivered: 2,
+  read: 3,
+};
 
 const els = {
   chatLoading: document.getElementById('chat-loading'),
@@ -79,6 +94,7 @@ const els = {
   activePeerDot: document.getElementById('active-peer-dot'),
   activePeerName: document.getElementById('active-peer-name'),
   activePeerStatus: document.getElementById('active-peer-status'),
+  connectionPill: document.getElementById('connection-pill'),
 
   chatEmptyStage: document.getElementById('chat-empty-stage'),
   chatThread: document.getElementById('chat-thread'),
@@ -96,6 +112,13 @@ const els = {
   retryMessagesBtn: document.getElementById('retry-messages-btn'),
   messagesEmpty: document.getElementById('messages-empty'),
   messageList: document.getElementById('message-list'),
+
+  typingIndicator: document.getElementById('typing-indicator'),
+  typingIndicatorText: document.getElementById('typing-indicator-text'),
+  composerNotice: document.getElementById('composer-notice'),
+  messageForm: document.getElementById('message-form'),
+  messageInput: document.getElementById('message-input'),
+  messageSendBtn: document.getElementById('message-send-btn'),
 
   logoutButtons: [
     document.getElementById('sidebar-logout-btn'),
@@ -123,20 +146,71 @@ const state = {
   messagesHasMore: false,
   messagesController: null,
   loadingOlderMessages: false,
+
+  sendQueue: [],
+  drainingQueue: false,
+  queueRetryTimerId: null,
+
+  lastSyncedMessageId: null,
+  typingConversationTimers: new Map(),
+  outgoingTypingConvId: null,
+  outgoingTypingStopTimer: null,
+  lastTypingSentAt: 0,
 };
 
 function isAbortError(err) {
   return err instanceof DOMException && err.name === 'AbortError';
 }
 
+function generateClientId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `msg_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function resetLocalSessionArtifacts() {
+  clearTimeout(state.searchTimerId);
+  clearTimeout(state.queueRetryTimerId);
+  clearTimeout(state.outgoingTypingStopTimer);
+  for (const timerId of state.typingConversationTimers.values()) {
+    clearTimeout(timerId);
+  }
+  state.typingConversationTimers.clear();
+  state.searchController?.abort();
+  state.conversationsController?.abort();
+  state.messagesController?.abort();
+  state.sendQueue = [];
+  state.drainingQueue = false;
+  state.outgoingTypingConvId = null;
+  disconnectSocket();
+}
+
 function redirectToLogin(reason) {
+  resetLocalSessionArtifacts();
   const suffix = reason ? `?reason=${encodeURIComponent(reason)}` : '';
   window.location.replace(`/login.html${suffix}`);
+}
+
+function reloadTabForChangedAccount() {
+  resetLocalSessionArtifacts();
+  window.location.replace('/chat.html');
 }
 
 function setSidebarOpen(open) {
   els.chatApp.classList.toggle('sidebar-open', open);
   els.sidebarToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function updateConnectionPill(status) {
+  const labels = {
+    connected: 'Live',
+    connecting: 'Connecting...',
+    reconnecting: 'Reconnecting...',
+    disconnected: 'Offline',
+  };
+  els.connectionPill.textContent = labels[status] || 'Offline';
+  els.connectionPill.className = `session-pill is-${status}`;
 }
 
 function renderCurrentUser(user) {
@@ -157,10 +231,39 @@ function showSessionStatus(text, isError = false) {
   els.sessionStatusAlert.hidden = false;
 }
 
+function showComposerNotice(text) {
+  if (!text) {
+    els.composerNotice.textContent = '';
+    els.composerNotice.hidden = true;
+    return;
+  }
+  els.composerNotice.textContent = text;
+  els.composerNotice.hidden = false;
+}
+
+function updateLastKnownMessageId(messageId) {
+  if (!messageId || !OBJECT_ID_PATTERN.test(messageId)) return;
+  if (!state.lastSyncedMessageId || messageId > state.lastSyncedMessageId) {
+    state.lastSyncedMessageId = messageId;
+  }
+}
+
+function sortConversationsByRecency() {
+  state.conversations.sort((a, b) => {
+    const aHasMsg = Boolean(a.lastMessage);
+    const bHasMsg = Boolean(b.lastMessage);
+    if (aHasMsg !== bHasMsg) return aHasMsg ? -1 : 1;
+    const aTime = Date.parse(a.lastMessage?.createdAt || a.updatedAt || 0) || 0;
+    const bTime = Date.parse(b.lastMessage?.createdAt || b.updatedAt || 0) || 0;
+    return bTime - aTime;
+  });
+}
+
 function syncConversationsListUI() {
   renderConversationList(els.conversationList, state.conversations, {
     activeConversationId: state.activeConversationId,
     currentUserId: state.currentUser.id,
+    typingConversationIds: state.typingConversationTimers,
     onSelect: (conv) => {
       void selectConversation(conv);
     },
@@ -169,6 +272,97 @@ function syncConversationsListUI() {
   const hasItems = state.conversations.length > 0;
   els.conversationsEmpty.hidden = hasItems;
   els.conversationsMoreWrap.hidden = !state.conversationsHasMore;
+}
+
+function getActiveConversation() {
+  if (!state.activeConversationId) return null;
+  return state.conversations.find((c) => c.id === state.activeConversationId) || null;
+}
+
+function renderActiveHeader(conversation) {
+  if (!conversation) return;
+  const peer = conversation.participant || {
+    name: 'Unknown User',
+    username: 'unknown',
+    isOnline: false,
+    lastSeen: null,
+  };
+  const displayName = peer.name || peer.username;
+  const isTyping = state.typingConversationTimers.has(conversation.id);
+
+  els.workspaceTitle.hidden = true;
+  els.activePeer.hidden = false;
+  els.activePeerAvatar.textContent = getInitial(displayName);
+  els.activePeerDot.className = peer.isOnline ? 'online-dot is-online' : 'online-dot';
+  els.activePeerName.textContent = `${displayName} (@${peer.username})`;
+
+  if (isTyping) {
+    els.activePeerStatus.textContent = 'Typing...';
+    els.activePeerStatus.className = 'active-peer-status is-typing';
+    els.typingIndicatorText.textContent = `${displayName} is typing...`;
+    els.typingIndicator.hidden = false;
+  } else {
+    els.activePeerStatus.textContent = formatPresence(peer);
+    els.activePeerStatus.className = 'active-peer-status';
+    els.typingIndicatorText.textContent = '';
+    els.typingIndicator.hidden = true;
+  }
+}
+
+function renderActiveMessages() {
+  renderMessageList(els.messageList, state.messages, state.currentUser.id, {
+    onRetryFailed: (msg) => retryFailedMessage(msg),
+    onDismissFailed: (msg) => dismissFailedMessage(msg),
+  });
+
+  const hasMessages = state.messages.length > 0;
+  els.messagesStateWrap.hidden = hasMessages;
+  els.messagesEmpty.hidden = hasMessages;
+  syncMessagesPaginationUI();
+}
+
+function isNearBottom() {
+  const el = els.messagesViewport;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+}
+
+function scrollToBottom() {
+  els.messagesViewport.scrollTop = els.messagesViewport.scrollHeight;
+}
+
+function higherStatus(a, b) {
+  return (STATUS_RANK[a] ?? 0) >= (STATUS_RANK[b] ?? 0) ? a : b;
+}
+
+function mergeServerMessageIntoActive(serverMsg) {
+  updateLastKnownMessageId(serverMsg.id);
+  if (serverMsg.conversationId !== state.activeConversationId) return false;
+
+  const idx = state.messages.findIndex(
+    (m) =>
+      (m.id && m.id === serverMsg.id) ||
+      (m.clientId && serverMsg.clientId && m.clientId === serverMsg.clientId),
+  );
+
+  if (idx !== -1) {
+    const existing = state.messages[idx];
+    state.messages[idx] = {
+      ...serverMsg,
+      status: higherStatus(existing.status, serverMsg.status),
+    };
+  } else {
+    // Keep optimistic queued/sending/failed messages at the end in chronological order.
+    const firstPendingIdx = state.messages.findIndex(
+      (m) => !OBJECT_ID_PATTERN.test(m.id || ''),
+    );
+    if (firstPendingIdx === -1) {
+      state.messages.push(serverMsg);
+    } else {
+      state.messages.splice(firstPendingIdx, 0, serverMsg);
+    }
+  }
+
+  return true;
 }
 
 async function loadInitialConversations() {
@@ -194,6 +388,9 @@ async function loadInitialConversations() {
     state.conversations = data.conversations;
     state.conversationsNextCursor = data.nextCursor;
     state.conversationsHasMore = data.hasMore;
+    for (const conv of data.conversations) {
+      updateLastKnownMessageId(conv.lastMessage?.id);
+    }
     els.conversationsLoading.hidden = true;
     syncConversationsListUI();
   } catch (err) {
@@ -206,6 +403,29 @@ async function loadInitialConversations() {
     if (state.conversationsController === controller) {
       els.refreshConversationsBtn.disabled = false;
     }
+  }
+}
+
+async function refreshConversationsSilently() {
+  try {
+    const data = await listConversations({ limit: CONVERSATIONS_PAGE_SIZE });
+    const existingExtra = state.conversations.filter(
+      (oldConv) => !data.conversations.some((fresh) => fresh.id === oldConv.id),
+    );
+    state.conversations = [...data.conversations, ...existingExtra];
+    if (!state.conversationsNextCursor) {
+      state.conversationsNextCursor = data.nextCursor;
+      state.conversationsHasMore = data.hasMore;
+    }
+    for (const conv of data.conversations) {
+      updateLastKnownMessageId(conv.lastMessage?.id);
+    }
+    sortConversationsByRecency();
+    syncConversationsListUI();
+    const active = getActiveConversation();
+    if (active) renderActiveHeader(active);
+  } catch {
+    // Keep existing list on transient reconnect refresh errors.
   }
 }
 
@@ -227,6 +447,7 @@ async function loadMoreConversations() {
       if (!seen.has(conv.id)) {
         state.conversations.push(conv);
         seen.add(conv.id);
+        updateLastKnownMessageId(conv.lastMessage?.id);
       }
     }
     state.conversationsNextCursor = data.nextCursor;
@@ -245,6 +466,8 @@ async function loadMoreConversations() {
 function upsertConversation(conversation) {
   const withoutExisting = state.conversations.filter((c) => c.id !== conversation.id);
   state.conversations = [conversation, ...withoutExisting];
+  updateLastKnownMessageId(conversation.lastMessage?.id);
+  sortConversationsByRecency();
   syncConversationsListUI();
 }
 
@@ -360,23 +583,6 @@ async function openUserConversation(user) {
   }
 }
 
-function renderActiveHeader(conversation) {
-  const peer = conversation.participant || {
-    name: 'Unknown User',
-    username: 'unknown',
-    isOnline: false,
-    lastSeen: null,
-  };
-  const displayName = peer.name || peer.username;
-
-  els.workspaceTitle.hidden = true;
-  els.activePeer.hidden = false;
-  els.activePeerAvatar.textContent = getInitial(displayName);
-  els.activePeerDot.className = peer.isOnline ? 'online-dot is-online' : 'online-dot';
-  els.activePeerName.textContent = `${displayName} (@${peer.username})`;
-  els.activePeerStatus.textContent = formatPresence(peer);
-}
-
 function syncMessagesPaginationUI() {
   const hasMessages = state.messages.length > 0;
   els.messagesPagination.hidden = !hasMessages;
@@ -388,11 +594,102 @@ function syncMessagesPaginationUI() {
   els.messagesStartMarker.hidden = state.messagesHasMore || !hasMessages;
 }
 
+function getPendingItemsForConversation(conversationId) {
+  const queuedClientIds = new Set(
+    state.sendQueue
+      .filter((item) => item.conversationId === conversationId)
+      .map((item) => item.clientId),
+  );
+  return state.messages.filter(
+    (m) =>
+      m.conversationId === conversationId &&
+      (m.status === 'failed' || queuedClientIds.has(m.clientId)),
+  );
+}
+
+async function acknowledgeReadForActiveConversation() {
+  const conversationId = state.activeConversationId;
+  if (!conversationId || !state.currentUser || document.visibilityState !== 'visible') {
+    return;
+  }
+
+  let newestUnreadIncoming = null;
+  for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+    const msg = state.messages[i];
+    if (
+      msg.senderId !== state.currentUser.id &&
+      OBJECT_ID_PATTERN.test(msg.id || '') &&
+      msg.status !== 'read'
+    ) {
+      newestUnreadIncoming = msg;
+      break;
+    }
+  }
+
+  if (!newestUnreadIncoming) return;
+
+  const ack = await emitWithAck('message:read', {
+    conversationId,
+    upToMessageId: newestUnreadIncoming.id,
+  });
+
+  if (ack.ok) {
+    for (const msg of state.messages) {
+      if (
+        msg.senderId !== state.currentUser.id &&
+        OBJECT_ID_PATTERN.test(msg.id || '') &&
+        msg.id <= newestUnreadIncoming.id
+      ) {
+        msg.status = 'read';
+      }
+    }
+    const conv = state.conversations.find((c) => c.id === conversationId);
+    if (conv) {
+      conv.unreadCount = 0;
+      if (conv.lastMessage && conv.lastMessage.senderId !== state.currentUser.id) {
+        conv.lastMessage.status = 'read';
+      }
+      syncConversationsListUI();
+    }
+  }
+}
+
+async function acknowledgeDeliveredForMessages(messages) {
+  if (!state.currentUser || !isSocketConnected()) return;
+
+  const grouped = new Map();
+  for (const msg of messages) {
+    if (
+      msg.senderId !== state.currentUser.id &&
+      msg.status === 'sent' &&
+      OBJECT_ID_PATTERN.test(msg.id || '')
+    ) {
+      let list = grouped.get(msg.conversationId);
+      if (!list) {
+        list = [];
+        grouped.set(msg.conversationId, list);
+      }
+      list.push(msg.id);
+    }
+  }
+
+  for (const [conversationId, ids] of grouped.entries()) {
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100);
+      await emitWithAck('message:delivered', {
+        conversationId,
+        messageIds: batch,
+      });
+    }
+  }
+}
+
 async function loadInitialMessages(conversationId) {
   state.messagesController?.abort();
   const controller = new AbortController();
   state.messagesController = controller;
 
+  const pendingLocal = getPendingItemsForConversation(conversationId);
   state.messages = [];
   state.messagesNextCursor = null;
   state.messagesHasMore = false;
@@ -413,22 +710,26 @@ async function loadInitialMessages(conversationId) {
     });
     if (controller.signal.aborted || state.activeConversationId !== conversationId) return;
 
-    // API returns newest-first when paginating backwards; reverse to show oldest -> newest.
-    state.messages = [...data.messages].reverse();
+    const loaded = [...data.messages].reverse();
+    for (const m of loaded) {
+      updateLastKnownMessageId(m.id);
+    }
+
+    const loadedClientIds = new Set(loaded.map((m) => m.clientId));
+    const remainingPending = pendingLocal.filter((m) => !loadedClientIds.has(m.clientId));
+
+    state.messages = [...loaded, ...remainingPending];
     state.messagesNextCursor = data.nextCursor;
     state.messagesHasMore = data.hasMore;
 
     els.messagesLoading.hidden = true;
+    renderActiveMessages();
 
-    if (state.messages.length === 0) {
-      els.messagesEmpty.hidden = false;
-      return;
+    if (state.messages.length > 0) {
+      scrollToBottom();
+      await acknowledgeDeliveredForMessages(loaded);
+      await acknowledgeReadForActiveConversation();
     }
-
-    els.messagesStateWrap.hidden = true;
-    renderMessageList(els.messageList, state.messages, state.currentUser.id);
-    syncMessagesPaginationUI();
-    els.messagesViewport.scrollTop = els.messagesViewport.scrollHeight;
   } catch (err) {
     if (isAbortError(err) || state.activeConversationId !== conversationId) return;
     els.messagesLoading.hidden = true;
@@ -438,9 +739,72 @@ async function loadInitialMessages(conversationId) {
   }
 }
 
+async function reloadActiveHistoryOnReconnect(conversationId) {
+  if (!conversationId || state.activeConversationId !== conversationId) return;
+
+  try {
+    const fetchLimit = Math.max(MESSAGES_PAGE_SIZE, state.messages.length || MESSAGES_PAGE_SIZE);
+    const data = await listMessages(conversationId, {
+      limit: Math.min(100, fetchLimit),
+    });
+    if (state.activeConversationId !== conversationId) return;
+
+    const wasNearBottom = isNearBottom();
+    const prevScrollHeight = els.messagesViewport.scrollHeight;
+    const prevScrollTop = els.messagesViewport.scrollTop;
+
+    const freshChronological = [...data.messages].reverse();
+    for (const m of freshChronological) {
+      updateLastKnownMessageId(m.id);
+    }
+
+    const freshMap = new Map(freshChronological.map((m) => [m.id, m]));
+    const freshClientIds = new Set(freshChronological.map((m) => m.clientId));
+
+    // Preserve any older paginated messages already loaded above the reloaded tail.
+    const oldestFreshId = freshChronological[0]?.id;
+    const preservedOlder = oldestFreshId
+      ? state.messages.filter(
+          (m) =>
+            OBJECT_ID_PATTERN.test(m.id || '') &&
+            m.id < oldestFreshId &&
+            !freshMap.has(m.id),
+        )
+      : [];
+
+    const pendingLocal = getPendingItemsForConversation(conversationId).filter(
+      (m) => !freshClientIds.has(m.clientId),
+    );
+
+    state.messages = [...preservedOlder, ...freshChronological, ...pendingLocal];
+    if (preservedOlder.length === 0) {
+      state.messagesNextCursor = data.nextCursor;
+      state.messagesHasMore = data.hasMore;
+    }
+
+    renderActiveMessages();
+    if (wasNearBottom) {
+      scrollToBottom();
+    } else {
+      els.messagesViewport.scrollTop =
+        prevScrollTop + (els.messagesViewport.scrollHeight - prevScrollHeight);
+    }
+
+    await acknowledgeDeliveredForMessages(freshChronological);
+    await acknowledgeReadForActiveConversation();
+  } catch {
+    // Keep already-rendered history if reconnect reload fails transiently.
+  }
+}
+
 async function loadOlderMessages() {
   const conversationId = state.activeConversationId;
-  if (!conversationId || !state.messagesHasMore || !state.messagesNextCursor || state.loadingOlderMessages) {
+  if (
+    !conversationId ||
+    !state.messagesHasMore ||
+    !state.messagesNextCursor ||
+    state.loadingOlderMessages
+  ) {
     return;
   }
 
@@ -467,16 +831,21 @@ async function loadOlderMessages() {
       .reverse()
       .filter((m) => !existingIds.has(m.id));
 
+    for (const m of olderChronological) {
+      updateLastKnownMessageId(m.id);
+    }
+
     state.messages = [...olderChronological, ...state.messages];
     state.messagesNextCursor = data.nextCursor;
     state.messagesHasMore = data.hasMore;
 
-    renderMessageList(els.messageList, state.messages, state.currentUser.id);
     state.loadingOlderMessages = false;
-    syncMessagesPaginationUI();
+    renderActiveMessages();
 
     const heightDelta = els.messagesViewport.scrollHeight - prevScrollHeight;
     els.messagesViewport.scrollTop = prevScrollTop + heightDelta;
+
+    await acknowledgeDeliveredForMessages(olderChronological);
   } catch (err) {
     if (isAbortError(err) || state.activeConversationId !== conversationId) return;
     state.loadingOlderMessages = false;
@@ -487,7 +856,483 @@ async function loadOlderMessages() {
   }
 }
 
+function emitTypingStopIfActive() {
+  clearTimeout(state.outgoingTypingStopTimer);
+  state.outgoingTypingStopTimer = null;
+
+  const convId = state.outgoingTypingConvId;
+  if (!convId) return;
+
+  state.outgoingTypingConvId = null;
+  state.lastTypingSentAt = 0;
+  if (isSocketConnected()) {
+    void emitWithAck('typing:stop', { conversationId: convId });
+  }
+}
+
+function handleComposerInput() {
+  const convId = state.activeConversationId;
+  if (!convId) return;
+
+  const hasText = els.messageInput.value.trim().length > 0;
+  if (!hasText) {
+    emitTypingStopIfActive();
+    return;
+  }
+
+  const now = Date.now();
+  if (
+    state.outgoingTypingConvId !== convId ||
+    now - state.lastTypingSentAt >= TYPING_KEEPALIVE_MS
+  ) {
+    if (state.outgoingTypingConvId && state.outgoingTypingConvId !== convId) {
+      emitTypingStopIfActive();
+    }
+    state.outgoingTypingConvId = convId;
+    state.lastTypingSentAt = now;
+    if (isSocketConnected()) {
+      void emitWithAck('typing:start', { conversationId: convId });
+    }
+  }
+
+  clearTimeout(state.outgoingTypingStopTimer);
+  state.outgoingTypingStopTimer = setTimeout(() => {
+    emitTypingStopIfActive();
+  }, TYPING_STOP_DELAY_MS);
+}
+
+function scheduleQueueDrain(delayMs) {
+  clearTimeout(state.queueRetryTimerId);
+  state.queueRetryTimerId = setTimeout(() => {
+    void processSendQueue();
+  }, delayMs);
+}
+
+function updateOptimisticMessage(clientId, patch) {
+  const msg = state.messages.find((m) => m.clientId === clientId);
+  if (msg) {
+    Object.assign(msg, patch);
+    renderActiveMessages();
+  }
+}
+
+function updateConversationAfterMessage(message, { incrementUnread = false } = {}) {
+  const conv = state.conversations.find((c) => c.id === message.conversationId);
+  if (!conv) {
+    void getConversation(message.conversationId)
+      .then((data) => {
+        upsertConversation(data.conversation);
+      })
+      .catch(() => {});
+    return;
+  }
+
+  const prevLastId = conv.lastMessage?.id;
+  if (!prevLastId || message.id >= prevLastId) {
+    conv.lastMessage = {
+      id: message.id,
+      senderId: message.senderId,
+      content: message.content,
+      status: message.status,
+      createdAt: message.createdAt,
+    };
+    conv.updatedAt = message.createdAt;
+  }
+
+  if (incrementUnread) {
+    conv.unreadCount = (conv.unreadCount || 0) + 1;
+  }
+
+  sortConversationsByRecency();
+  syncConversationsListUI();
+}
+
+async function processSendQueue() {
+  if (state.drainingQueue || state.sendQueue.length === 0) return;
+  state.drainingQueue = true;
+
+  try {
+    while (state.sendQueue.length > 0) {
+      const item = state.sendQueue[0];
+      const currentId = state.currentUser?.id;
+      const tokenId = getTokenUserId();
+
+      // Never send queued messages if account switched or token mismatches UI user.
+      if (!currentId || item.ownerUserId !== currentId || (tokenId && tokenId !== currentId)) {
+        state.sendQueue = [];
+        showComposerNotice('');
+        break;
+      }
+
+      if (!isSocketConnected()) {
+        updateOptimisticMessage(item.clientId, { status: 'queued' });
+        break;
+      }
+
+      const waitMs = item.nextRetryAt - Date.now();
+      if (waitMs > 0) {
+        scheduleQueueDrain(waitMs);
+        break;
+      }
+
+      updateOptimisticMessage(item.clientId, { status: 'sending' });
+
+      const ack = await emitWithAck('message:send', {
+        conversationId: item.conversationId,
+        clientId: item.clientId,
+        content: item.content,
+      });
+
+      if (state.currentUser?.id !== item.ownerUserId) {
+        state.sendQueue = [];
+        break;
+      }
+
+      if (ack.ok) {
+        state.sendQueue.shift();
+        const serverMsg = ack.data.message;
+        if (mergeServerMessageIntoActive(serverMsg)) {
+          renderActiveMessages();
+        }
+        updateConversationAfterMessage(serverMsg);
+        if (state.sendQueue.length === 0) {
+          showComposerNotice('');
+        }
+        continue;
+      }
+
+      const errorCode = ack.error?.code;
+      if (errorCode === 'RATE_LIMITED') {
+        item.attempts += 1;
+        const backoffMs = Math.min(15_000, 2_000 * 2 ** Math.min(item.attempts - 1, 3));
+        item.nextRetryAt = Date.now() + backoffMs;
+        updateOptimisticMessage(item.clientId, { status: 'queued' });
+        showComposerNotice('Rate limit reached — queued messages will retry automatically.');
+        scheduleQueueDrain(backoffMs);
+        break;
+      }
+
+      if (errorCode === 'DISCONNECTED' || errorCode === 'TIMEOUT') {
+        item.nextRetryAt = Date.now() + 3_000;
+        updateOptimisticMessage(item.clientId, { status: 'queued' });
+        if (isSocketConnected()) {
+          scheduleQueueDrain(3_000);
+        }
+        break;
+      }
+
+      if (errorCode === 'IDENTITY_MISMATCH') {
+        state.sendQueue = [];
+        reloadTabForChangedAccount();
+        break;
+      }
+
+      // Permanent failure (e.g. VALIDATION_ERROR, FORBIDDEN, NOT_FOUND)
+      state.sendQueue.shift();
+      updateOptimisticMessage(item.clientId, {
+        status: 'failed',
+        errorMessage: ack.error?.message || 'Failed to send message',
+      });
+    }
+  } finally {
+    state.drainingQueue = false;
+  }
+}
+
+function enqueueMessage(conversationId, content, existingClientId = null) {
+  if (!state.currentUser || !conversationId) return;
+
+  const clientId = existingClientId || generateClientId();
+  const nowIso = new Date().toISOString();
+  const optimistic = {
+    id: clientId,
+    conversationId,
+    senderId: state.currentUser.id,
+    clientId,
+    content,
+    status: isSocketConnected() ? 'sending' : 'queued',
+    deliveredAt: null,
+    readAt: null,
+    createdAt: nowIso,
+  };
+
+  if (conversationId === state.activeConversationId) {
+    const existingIdx = state.messages.findIndex((m) => m.clientId === clientId);
+    if (existingIdx !== -1) {
+      state.messages[existingIdx] = optimistic;
+    } else {
+      state.messages.push(optimistic);
+    }
+    renderActiveMessages();
+    scrollToBottom();
+  }
+
+  state.sendQueue.push({
+    ownerUserId: state.currentUser.id,
+    conversationId,
+    clientId,
+    content,
+    attempts: 0,
+    nextRetryAt: 0,
+  });
+
+  void processSendQueue();
+}
+
+function retryFailedMessage(msg) {
+  if (!msg?.conversationId || !msg?.content) return;
+  enqueueMessage(msg.conversationId, msg.content, msg.clientId);
+}
+
+function dismissFailedMessage(msg) {
+  state.messages = state.messages.filter((m) => m.clientId !== msg.clientId);
+  renderActiveMessages();
+}
+
+function handleMessageSubmit(event) {
+  event.preventDefault();
+  const conversationId = state.activeConversationId;
+  if (!conversationId || !state.currentUser) return;
+
+  const content = els.messageInput.value.trim();
+  if (!content) return;
+
+  if (content.length > MAX_MESSAGE_LENGTH) {
+    showComposerNotice(`Message cannot exceed ${MAX_MESSAGE_LENGTH} characters.`);
+    return;
+  }
+
+  showComposerNotice('');
+  els.messageInput.value = '';
+  emitTypingStopIfActive();
+  enqueueMessage(conversationId, content);
+}
+
+async function syncMissedMessagesOnConnect({ isReconnect }) {
+  if (!state.currentUser || !isSocketConnected()) return;
+
+  let after = isReconnect ? state.lastSyncedMessageId || undefined : undefined;
+
+  for (let page = 0; page < 10; page += 1) {
+    const payload = after ? { after, limit: 100 } : { limit: 100 };
+    const ack = await emitWithAck('messages:sync', payload);
+    if (!ack.ok || !Array.isArray(ack.data?.messages)) break;
+
+    const synced = ack.data.messages;
+    if (synced.length === 0) break;
+
+    let activeChanged = false;
+    const wasNearBottom = isNearBottom();
+    const batchForDelivered = [];
+
+    for (const msg of synced) {
+      updateLastKnownMessageId(msg.id);
+      if (msg.senderId !== state.currentUser.id && msg.status === 'sent') {
+        batchForDelivered.push(msg);
+      }
+      if (mergeServerMessageIntoActive(msg)) {
+        activeChanged = true;
+      }
+      updateConversationAfterMessage(msg, {
+        incrementUnread:
+          isReconnect &&
+          msg.senderId !== state.currentUser.id &&
+          (msg.conversationId !== state.activeConversationId ||
+            document.visibilityState !== 'visible'),
+      });
+    }
+
+    if (activeChanged) {
+      renderActiveMessages();
+      if (wasNearBottom) scrollToBottom();
+    }
+
+    if (batchForDelivered.length > 0) {
+      await acknowledgeDeliveredForMessages(batchForDelivered);
+    }
+
+    if (isReconnect) {
+      after = synced[synced.length - 1].id;
+    }
+    if (!ack.data.hasMore) break;
+  }
+}
+
+function handleIncomingMessageNew(payload) {
+  const message = payload?.message;
+  if (!message || !state.currentUser) return;
+
+  const isMine = message.senderId === state.currentUser.id;
+  const isActiveVisible =
+    message.conversationId === state.activeConversationId &&
+    document.visibilityState === 'visible';
+
+  const wasNearBottom = isNearBottom();
+  if (mergeServerMessageIntoActive(message)) {
+    renderActiveMessages();
+    if (wasNearBottom || isMine) {
+      scrollToBottom();
+    }
+  }
+
+  updateConversationAfterMessage(message, {
+    incrementUnread: !isMine && !isActiveVisible,
+  });
+
+  if (!isMine) {
+    void emitWithAck('message:delivered', {
+      conversationId: message.conversationId,
+      messageIds: [message.id],
+    }).then(() => {
+      if (
+        message.conversationId === state.activeConversationId &&
+        document.visibilityState === 'visible'
+      ) {
+        return acknowledgeReadForActiveConversation();
+      }
+      return undefined;
+    });
+  }
+}
+
+function handleIncomingMessageStatus(payload) {
+  if (!payload || !state.currentUser) return;
+  const { conversationId, messageIds, upToMessageId, status, byUserId } = payload;
+  if (!conversationId || !status) return;
+
+  const idSet = new Set(Array.isArray(messageIds) ? messageIds : []);
+
+  if (conversationId === state.activeConversationId) {
+    let changed = false;
+    for (const msg of state.messages) {
+      const matchesId = msg.id && idSet.has(msg.id);
+      const matchesReadCutoff =
+        status === 'read' &&
+        upToMessageId &&
+        msg.senderId === state.currentUser.id &&
+        OBJECT_ID_PATTERN.test(msg.id || '') &&
+        msg.id <= upToMessageId;
+
+      if (matchesId || matchesReadCutoff) {
+        const nextStatus = higherStatus(msg.status, status);
+        if (nextStatus !== msg.status) {
+          msg.status = nextStatus;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      const prevTop = els.messagesViewport.scrollTop;
+      renderActiveMessages();
+      els.messagesViewport.scrollTop = prevTop;
+    }
+  }
+
+  const conv = state.conversations.find((c) => c.id === conversationId);
+  if (conv) {
+    if (status === 'read' && byUserId === state.currentUser.id) {
+      conv.unreadCount = 0;
+    }
+    if (conv.lastMessage) {
+      const lastMatchesId = idSet.has(conv.lastMessage.id);
+      const lastMatchesCutoff =
+        status === 'read' &&
+        upToMessageId &&
+        conv.lastMessage.senderId === state.currentUser.id &&
+        conv.lastMessage.id <= upToMessageId;
+      if (lastMatchesId || lastMatchesCutoff) {
+        conv.lastMessage.status = higherStatus(conv.lastMessage.status, status);
+      }
+    }
+    syncConversationsListUI();
+  }
+}
+
+function setRemoteTyping(conversationId, isTyping) {
+  const existingTimer = state.typingConversationTimers.get(conversationId);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    state.typingConversationTimers.delete(conversationId);
+  }
+
+  if (isTyping) {
+    const timer = setTimeout(() => {
+      state.typingConversationTimers.delete(conversationId);
+      syncConversationsListUI();
+      const active = getActiveConversation();
+      if (active?.id === conversationId) {
+        renderActiveHeader(active);
+      }
+    }, TYPING_REMOTE_EXPIRE_MS);
+    state.typingConversationTimers.set(conversationId, timer);
+  }
+
+  syncConversationsListUI();
+  const active = getActiveConversation();
+  if (active?.id === conversationId) {
+    renderActiveHeader(active);
+  }
+}
+
+function handleIncomingTypingUpdate(payload) {
+  if (!payload || !state.currentUser) return;
+  if (payload.userId === state.currentUser.id) return;
+  setRemoteTyping(payload.conversationId, Boolean(payload.isTyping));
+}
+
+function handleIncomingPresenceUpdate(payload) {
+  if (!payload || !payload.userId) return;
+  let updated = false;
+
+  for (const conv of state.conversations) {
+    if (conv.participant?.id === payload.userId) {
+      conv.participant.isOnline = Boolean(payload.isOnline);
+      if (payload.lastSeen) {
+        conv.participant.lastSeen = payload.lastSeen;
+      }
+      updated = true;
+    }
+  }
+
+  if (updated) {
+    syncConversationsListUI();
+    const active = getActiveConversation();
+    if (active && active.participant?.id === payload.userId) {
+      renderActiveHeader(active);
+    }
+  }
+}
+
+function startRealtimeSocket() {
+  if (!state.currentUser) return;
+
+  connectSocket({
+    expectedUserId: state.currentUser.id,
+    onConnectionState: updateConnectionPill,
+    onConnect: async ({ isReconnect }) => {
+      await syncMissedMessagesOnConnect({ isReconnect });
+      await refreshConversationsSilently();
+      if (isReconnect && state.activeConversationId) {
+        await reloadActiveHistoryOnReconnect(state.activeConversationId);
+      } else if (state.activeConversationId) {
+        await acknowledgeReadForActiveConversation();
+      }
+      await processSendQueue();
+    },
+    onMessageNew: handleIncomingMessageNew,
+    onMessageStatus: handleIncomingMessageStatus,
+    onTypingUpdate: handleIncomingTypingUpdate,
+    onPresenceUpdate: handleIncomingPresenceUpdate,
+    onIdentityMismatch: reloadTabForChangedAccount,
+    onAuthError: () => redirectToLogin('expired'),
+  });
+}
+
 async function selectConversation(conversation) {
+  if (state.activeConversationId !== conversation.id) {
+    emitTypingStopIfActive();
+  }
+
   state.activeConversationId = conversation.id;
   window.history.replaceState(null, '', `#c=${encodeURIComponent(conversation.id)}`);
 
@@ -521,9 +1366,11 @@ async function restoreConversationFromHash() {
 }
 
 async function handleLogout() {
+  emitTypingStopIfActive();
   for (const btn of els.logoutButtons) {
     if (btn) btn.disabled = true;
   }
+  resetLocalSessionArtifacts();
   await logout();
   redirectToLogin('logged_out');
 }
@@ -541,6 +1388,7 @@ async function initializeProtectedPage() {
 
     await loadInitialConversations();
     await restoreConversationFromHash();
+    startRealtimeSocket();
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       redirectToLogin();
@@ -556,6 +1404,36 @@ async function initializeProtectedPage() {
 
 onSessionEnded((reason) => {
   redirectToLogin(reason);
+});
+
+onSessionChanged((event) => {
+  if (event.type === 'USER_CHANGED') {
+    reloadTabForChangedAccount();
+    return;
+  }
+  if (event.type === 'LOGIN') {
+    if (!state.currentUser || (event.userId && event.userId !== state.currentUser.id)) {
+      reloadTabForChangedAccount();
+      return;
+    }
+    // Same account logged in elsewhere: refresh in-memory token and socket auth immediately.
+    void refreshAccessToken()
+      .then(() => fetchCurrentUser())
+      .then((user) => {
+        state.currentUser = user;
+        renderCurrentUser(user);
+        startRealtimeSocket();
+      })
+      .catch(() => {
+        reloadTabForChangedAccount();
+      });
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    void acknowledgeReadForActiveConversation();
+  }
 });
 
 els.sidebarToggle?.addEventListener('click', () => setSidebarOpen(true));
@@ -604,6 +1482,18 @@ els.loadOlderMessagesBtn?.addEventListener('click', () => {
 });
 els.retryOlderMessagesBtn?.addEventListener('click', () => {
   void loadOlderMessages();
+});
+
+els.messageForm?.addEventListener('submit', handleMessageSubmit);
+els.messageInput?.addEventListener('input', handleComposerInput);
+els.messageInput?.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    els.messageForm?.requestSubmit();
+  }
+});
+els.messageInput?.addEventListener('blur', () => {
+  emitTypingStopIfActive();
 });
 
 for (const btn of els.logoutButtons) {

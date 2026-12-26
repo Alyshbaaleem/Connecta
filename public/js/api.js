@@ -1,4 +1,5 @@
-// Connecta API client with in-memory access token and cross-tab locked refresh.
+// Connecta API client with in-memory access token, cross-tab locked refresh,
+// and BroadcastChannel session synchronization.
 
 const API_BASE = '/api/v1';
 const REFRESH_LOCK_NAME = 'connecta_auth_refresh';
@@ -12,14 +13,26 @@ let refreshInFlight = null;
 let proactiveRefreshTimer = null;
 
 const sessionEndedListeners = new Set();
+const sessionChangedListeners = new Set();
 const authChannel =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null;
 
 if (authChannel) {
   authChannel.addEventListener('message', (event) => {
-    if (event.data?.type === 'LOGOUT') {
+    const data = event.data;
+    if (!data || typeof data.type !== 'string') return;
+
+    if (data.type === 'LOGOUT') {
       clearSessionState();
       notifySessionEnded('logged_out');
+      return;
+    }
+
+    if (data.type === 'LOGIN') {
+      notifySessionChanged({
+        type: 'LOGIN',
+        userId: typeof data.userId === 'string' ? data.userId : null,
+      });
     }
   });
 }
@@ -50,6 +63,16 @@ function notifySessionEnded(reason) {
   }
 }
 
+function notifySessionChanged(event) {
+  for (const listener of sessionChangedListeners) {
+    try {
+      listener(event);
+    } catch {
+      // Keep notifying remaining listeners.
+    }
+  }
+}
+
 function clearProactiveRefresh() {
   if (proactiveRefreshTimer !== null) {
     clearTimeout(proactiveRefreshTimer);
@@ -57,22 +80,28 @@ function clearProactiveRefresh() {
   }
 }
 
-function decodeJwtExpiryMs(token) {
+export function decodeJwtPayload(token) {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
-    const payload = JSON.parse(atob(padded));
-    return typeof payload?.exp === 'number' ? payload.exp * 1000 : null;
+    return JSON.parse(atob(padded));
   } catch {
     return null;
   }
 }
 
+export function getTokenUserId(token = accessToken) {
+  if (!token) return null;
+  const payload = decodeJwtPayload(token);
+  return typeof payload?.sub === 'string' ? payload.sub : null;
+}
+
 function scheduleProactiveRefresh(token) {
   clearProactiveRefresh();
-  const expMs = decodeJwtExpiryMs(token);
+  const payload = decodeJwtPayload(token);
+  const expMs = typeof payload?.exp === 'number' ? payload.exp * 1000 : null;
   if (!expMs) return;
 
   const remainingMs = expMs - Date.now();
@@ -98,11 +127,22 @@ function clearSessionState() {
   clearProactiveRefresh();
 }
 
+function assertTokenMatchesCurrentUser(token) {
+  const tokenUserId = getTokenUserId(token);
+  if (currentUser?.id && tokenUserId && tokenUserId !== currentUser.id) {
+    clearSessionState();
+    notifySessionChanged({ type: 'USER_CHANGED', userId: tokenUserId });
+    throw new ApiError(401, 'UNAUTHORIZED', 'Active account changed in another tab.');
+  }
+}
+
 function setSessionState(token, user) {
-  accessToken = token;
   if (user !== undefined) {
     currentUser = user;
+  } else {
+    assertTokenMatchesCurrentUser(token);
   }
+  accessToken = token;
   scheduleProactiveRefresh(token);
 }
 
@@ -151,6 +191,16 @@ export function onSessionEnded(listener) {
   return () => sessionEndedListeners.delete(listener);
 }
 
+/**
+ * Subscribe to cross-tab login or identity changes.
+ * @param {(event: { type: 'LOGIN' | 'USER_CHANGED', userId: string | null }) => void} listener
+ * @returns {() => void}
+ */
+export function onSessionChanged(listener) {
+  sessionChangedListeners.add(listener);
+  return () => sessionChangedListeners.delete(listener);
+}
+
 export function getAccessToken() {
   return accessToken;
 }
@@ -179,6 +229,7 @@ export async function refreshAccessToken() {
 /**
  * Perform an authenticated or public REST call against /api/v1.
  * Automatically acquires or refreshes the in-memory access token on 401.
+ * Refuses to send authenticated requests if the in-memory token belongs to another user.
  */
 export async function apiFetch(path, options = {}) {
   const {
@@ -198,6 +249,7 @@ export async function apiFetch(path, options = {}) {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
+    assertTokenMatchesCurrentUser(accessToken);
     tokenUsed = accessToken;
   }
 
@@ -235,6 +287,7 @@ export async function apiFetch(path, options = {}) {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
+    assertTokenMatchesCurrentUser(accessToken);
     return apiFetch(path, { ...options, _retried: true });
   }
 
@@ -260,6 +313,7 @@ export async function signup({ name, username, email, password }) {
     body: { name, username, email, password },
   });
   setSessionState(data.accessToken, data.user);
+  authChannel?.postMessage({ type: 'LOGIN', userId: data.user.id });
   return data;
 }
 
@@ -270,6 +324,7 @@ export async function login({ identifier, password }) {
     body: { identifier, password },
   });
   setSessionState(data.accessToken, data.user);
+  authChannel?.postMessage({ type: 'LOGIN', userId: data.user.id });
   return data;
 }
 
@@ -278,6 +333,11 @@ export async function fetchCurrentUser() {
     method: 'GET',
     auth: true,
   });
+  if (currentUser?.id && data.user?.id && currentUser.id !== data.user.id) {
+    clearSessionState();
+    notifySessionChanged({ type: 'USER_CHANGED', userId: data.user.id });
+    throw new ApiError(401, 'UNAUTHORIZED', 'Active account changed in another tab.');
+  }
   currentUser = data.user;
   return data.user;
 }
