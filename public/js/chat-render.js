@@ -1,8 +1,8 @@
 // Pure DOM rendering helpers for Phase 3 (textContent only, no HTML strings).
 
 const STATUS_TICKS = {
-  queued: 'Queued',
-  sending: 'Sending...',
+  pending: 'Pending',
+  sending: 'Pending',
   sent: '✓ Sent',
   delivered: '✓✓ Delivered',
   read: '✓✓ Read',
@@ -260,8 +260,13 @@ export function renderMessageList(
 
     if (isOutgoing) {
       const statusEl = document.createElement('span');
-      statusEl.className =
-        msg.status === 'read' ? 'message-status is-read' : 'message-status';
+      const statusClass =
+        msg.status === 'read'
+          ? 'message-status is-read'
+          : msg.status === 'pending' || msg.status === 'sending'
+            ? 'message-status is-pending'
+            : 'message-status';
+      statusEl.className = statusClass;
       statusEl.textContent = STATUS_TICKS[msg.status] || msg.status;
       metaEl.append(statusEl);
     }

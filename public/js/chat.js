@@ -21,7 +21,23 @@ import {
   renderMessageList,
   renderSearchResults,
 } from './chat-render.js';
-import { connectSocket, disconnectSocket, emitWithAck, isSocketConnected } from './socket.js';
+import {
+  deleteOutboxItem,
+  deleteOutboxItemByClientId,
+  enqueueOutboxMessage,
+  getNextPendingOutboxItem,
+  getOutboxForConversation,
+  markOutboxItemFailed,
+  requeueOutboxItem,
+  updateOutboxItem,
+} from './db.js';
+import {
+  connectSocket,
+  disconnectSocket,
+  emitWithAck,
+  isSocketConnected,
+  nudgeSocketReconnect,
+} from './socket.js';
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 const SEARCH_DEBOUNCE_MS = 250;
@@ -31,14 +47,18 @@ const MAX_MESSAGE_LENGTH = 4000;
 const TYPING_STOP_DELAY_MS = 2500;
 const TYPING_KEEPALIVE_MS = 2000;
 const TYPING_REMOTE_EXPIRE_MS = 5000;
+const OUTBOX_CHANNEL_NAME = 'connecta_outbox';
 const STATUS_RANK = {
   failed: 0,
-  queued: 0,
+  pending: 0,
   sending: 0,
   sent: 1,
   delivered: 2,
   read: 3,
 };
+
+const outboxChannel =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(OUTBOX_CHANNEL_NAME) : null;
 
 const els = {
   chatLoading: document.getElementById('chat-loading'),
@@ -147,7 +167,6 @@ const state = {
   messagesController: null,
   loadingOlderMessages: false,
 
-  sendQueue: [],
   drainingQueue: false,
   queueRetryTimerId: null,
 
@@ -169,6 +188,14 @@ function generateClientId() {
   return `msg_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
 }
 
+function runWithOutboxLock(userId, task) {
+  const lockName = `connecta_outbox_drain_${userId}`;
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request(lockName, task);
+  }
+  return task();
+}
+
 function resetLocalSessionArtifacts() {
   clearTimeout(state.searchTimerId);
   clearTimeout(state.queueRetryTimerId);
@@ -180,7 +207,6 @@ function resetLocalSessionArtifacts() {
   state.searchController?.abort();
   state.conversationsController?.abort();
   state.messagesController?.abort();
-  state.sendQueue = [];
   state.drainingQueue = false;
   state.outgoingTypingConvId = null;
   disconnectSocket();
@@ -311,8 +337,12 @@ function renderActiveHeader(conversation) {
 
 function renderActiveMessages() {
   renderMessageList(els.messageList, state.messages, state.currentUser.id, {
-    onRetryFailed: (msg) => retryFailedMessage(msg),
-    onDismissFailed: (msg) => dismissFailedMessage(msg),
+    onRetryFailed: (msg) => {
+      void retryFailedMessage(msg);
+    },
+    onDismissFailed: (msg) => {
+      void dismissFailedMessage(msg);
+    },
   });
 
   const hasMessages = state.messages.length > 0;
@@ -334,6 +364,33 @@ function higherStatus(a, b) {
   return (STATUS_RANK[a] ?? 0) >= (STATUS_RANK[b] ?? 0) ? a : b;
 }
 
+function outboxRecordToViewMessage(record) {
+  return {
+    id: record.clientId,
+    seq: record.seq,
+    conversationId: record.conversationId,
+    senderId: record.userId,
+    clientId: record.clientId,
+    content: record.content,
+    status: record.status === 'failed' ? 'failed' : 'pending',
+    errorMessage: record.errorMessage || null,
+    deliveredAt: null,
+    readAt: null,
+    createdAt: record.createdAt,
+  };
+}
+
+function mergeOutboxIntoMessages(serverMessages, outboxRecords) {
+  const serverClientIds = new Set(serverMessages.map((m) => m.clientId));
+  const merged = [...serverMessages];
+  for (const record of outboxRecords) {
+    if (!serverClientIds.has(record.clientId)) {
+      merged.push(outboxRecordToViewMessage(record));
+    }
+  }
+  return merged;
+}
+
 function mergeServerMessageIntoActive(serverMsg) {
   updateLastKnownMessageId(serverMsg.id);
   if (serverMsg.conversationId !== state.activeConversationId) return false;
@@ -351,7 +408,6 @@ function mergeServerMessageIntoActive(serverMsg) {
       status: higherStatus(existing.status, serverMsg.status),
     };
   } else {
-    // Keep optimistic queued/sending/failed messages at the end in chronological order.
     const firstPendingIdx = state.messages.findIndex(
       (m) => !OBJECT_ID_PATTERN.test(m.id || ''),
     );
@@ -363,6 +419,20 @@ function mergeServerMessageIntoActive(serverMsg) {
   }
 
   return true;
+}
+
+async function syncActiveOutboxView() {
+  const convId = state.activeConversationId;
+  const userId = state.currentUser?.id;
+  if (!convId || !userId) return;
+
+  const outboxRecords = await getOutboxForConversation(userId, convId);
+  const serverOnly = state.messages.filter((m) => OBJECT_ID_PATTERN.test(m.id || ''));
+  const wasNearBottom = isNearBottom();
+
+  state.messages = mergeOutboxIntoMessages(serverOnly, outboxRecords);
+  renderActiveMessages();
+  if (wasNearBottom) scrollToBottom();
 }
 
 async function loadInitialConversations() {
@@ -594,19 +664,6 @@ function syncMessagesPaginationUI() {
   els.messagesStartMarker.hidden = state.messagesHasMore || !hasMessages;
 }
 
-function getPendingItemsForConversation(conversationId) {
-  const queuedClientIds = new Set(
-    state.sendQueue
-      .filter((item) => item.conversationId === conversationId)
-      .map((item) => item.clientId),
-  );
-  return state.messages.filter(
-    (m) =>
-      m.conversationId === conversationId &&
-      (m.status === 'failed' || queuedClientIds.has(m.clientId)),
-  );
-}
-
 async function acknowledgeReadForActiveConversation() {
   const conversationId = state.activeConversationId;
   if (!conversationId || !state.currentUser || document.visibilityState !== 'visible') {
@@ -689,7 +746,6 @@ async function loadInitialMessages(conversationId) {
   const controller = new AbortController();
   state.messagesController = controller;
 
-  const pendingLocal = getPendingItemsForConversation(conversationId);
   state.messages = [];
   state.messagesNextCursor = null;
   state.messagesHasMore = false;
@@ -703,6 +759,14 @@ async function loadInitialMessages(conversationId) {
   els.messagesError.hidden = true;
   els.messagesEmpty.hidden = true;
 
+  const userId = state.currentUser.id;
+  let outboxRecords = [];
+  try {
+    outboxRecords = await getOutboxForConversation(userId, conversationId);
+  } catch {
+    outboxRecords = [];
+  }
+
   try {
     const data = await listMessages(conversationId, {
       limit: MESSAGES_PAGE_SIZE,
@@ -715,10 +779,7 @@ async function loadInitialMessages(conversationId) {
       updateLastKnownMessageId(m.id);
     }
 
-    const loadedClientIds = new Set(loaded.map((m) => m.clientId));
-    const remainingPending = pendingLocal.filter((m) => !loadedClientIds.has(m.clientId));
-
-    state.messages = [...loaded, ...remainingPending];
+    state.messages = mergeOutboxIntoMessages(loaded, outboxRecords);
     state.messagesNextCursor = data.nextCursor;
     state.messagesHasMore = data.hasMore;
 
@@ -733,6 +794,15 @@ async function loadInitialMessages(conversationId) {
   } catch (err) {
     if (isAbortError(err) || state.activeConversationId !== conversationId) return;
     els.messagesLoading.hidden = true;
+
+    // Even when offline and history fetch fails, still display queued/failed IndexedDB items.
+    if (outboxRecords.length > 0) {
+      state.messages = mergeOutboxIntoMessages([], outboxRecords);
+      renderActiveMessages();
+      scrollToBottom();
+      return;
+    }
+
     els.messagesErrorText.textContent =
       err instanceof ApiError ? err.message : 'Unable to load message history.';
     els.messagesError.hidden = false;
@@ -744,9 +814,10 @@ async function reloadActiveHistoryOnReconnect(conversationId) {
 
   try {
     const fetchLimit = Math.max(MESSAGES_PAGE_SIZE, state.messages.length || MESSAGES_PAGE_SIZE);
-    const data = await listMessages(conversationId, {
-      limit: Math.min(100, fetchLimit),
-    });
+    const [data, outboxRecords] = await Promise.all([
+      listMessages(conversationId, { limit: Math.min(100, fetchLimit) }),
+      getOutboxForConversation(state.currentUser.id, conversationId).catch(() => []),
+    ]);
     if (state.activeConversationId !== conversationId) return;
 
     const wasNearBottom = isNearBottom();
@@ -759,9 +830,6 @@ async function reloadActiveHistoryOnReconnect(conversationId) {
     }
 
     const freshMap = new Map(freshChronological.map((m) => [m.id, m]));
-    const freshClientIds = new Set(freshChronological.map((m) => m.clientId));
-
-    // Preserve any older paginated messages already loaded above the reloaded tail.
     const oldestFreshId = freshChronological[0]?.id;
     const preservedOlder = oldestFreshId
       ? state.messages.filter(
@@ -772,11 +840,10 @@ async function reloadActiveHistoryOnReconnect(conversationId) {
         )
       : [];
 
-    const pendingLocal = getPendingItemsForConversation(conversationId).filter(
-      (m) => !freshClientIds.has(m.clientId),
+    state.messages = mergeOutboxIntoMessages(
+      [...preservedOlder, ...freshChronological],
+      outboxRecords,
     );
-
-    state.messages = [...preservedOlder, ...freshChronological, ...pendingLocal];
     if (preservedOlder.length === 0) {
       state.messagesNextCursor = data.nextCursor;
       state.messagesHasMore = data.hasMore;
@@ -904,16 +971,8 @@ function handleComposerInput() {
 function scheduleQueueDrain(delayMs) {
   clearTimeout(state.queueRetryTimerId);
   state.queueRetryTimerId = setTimeout(() => {
-    void processSendQueue();
+    void processOutboxQueue();
   }, delayMs);
-}
-
-function updateOptimisticMessage(clientId, patch) {
-  const msg = state.messages.find((m) => m.clientId === clientId);
-  if (msg) {
-    Object.assign(msg, patch);
-    renderActiveMessages();
-  }
 }
 
 function updateConversationAfterMessage(message, { incrementUnread = false } = {}) {
@@ -947,146 +1006,247 @@ function updateConversationAfterMessage(message, { incrementUnread = false } = {
   syncConversationsListUI();
 }
 
-async function processSendQueue() {
-  if (state.drainingQueue || state.sendQueue.length === 0) return;
+async function processOutboxQueue() {
+  const userId = state.currentUser?.id;
+  if (!userId || state.drainingQueue) return;
   state.drainingQueue = true;
 
   try {
-    while (state.sendQueue.length > 0) {
-      const item = state.sendQueue[0];
+    while (true) {
       const currentId = state.currentUser?.id;
       const tokenId = getTokenUserId();
-
-      // Never send queued messages if account switched or token mismatches UI user.
-      if (!currentId || item.ownerUserId !== currentId || (tokenId && tokenId !== currentId)) {
-        state.sendQueue = [];
+      if (!currentId || currentId !== userId || (tokenId && tokenId !== currentId)) {
         showComposerNotice('');
         break;
       }
 
       if (!isSocketConnected()) {
-        updateOptimisticMessage(item.clientId, { status: 'queued' });
         break;
       }
 
-      const waitMs = item.nextRetryAt - Date.now();
-      if (waitMs > 0) {
-        scheduleQueueDrain(waitMs);
-        break;
-      }
+      const stepResult = await runWithOutboxLock(userId, async () => {
+        const latestUserId = state.currentUser?.id;
+        const latestTokenId = getTokenUserId();
+        if (!latestUserId || latestUserId !== userId || (latestTokenId && latestTokenId !== userId)) {
+          return { action: 'stop' };
+        }
+        if (!isSocketConnected()) {
+          return { action: 'stop' };
+        }
 
-      updateOptimisticMessage(item.clientId, { status: 'sending' });
+        const item = await getNextPendingOutboxItem(userId);
+        if (!item) {
+          return { action: 'empty' };
+        }
 
-      const ack = await emitWithAck('message:send', {
-        conversationId: item.conversationId,
-        clientId: item.clientId,
-        content: item.content,
+        const waitMs = (item.nextRetryAt || 0) - Date.now();
+        if (waitMs > 0) {
+          return {
+            action: 'wait',
+            delayMs: waitMs,
+            rateLimited: (item.attempts || 0) > 0,
+          };
+        }
+
+        const ack = await emitWithAck('message:send', {
+          conversationId: item.conversationId,
+          clientId: item.clientId,
+          content: item.content,
+        });
+
+        if (state.currentUser?.id !== userId) {
+          return { action: 'stop' };
+        }
+
+        if (ack.ok) {
+          // Remove from IndexedDB ONLY after server acknowledgement.
+          await deleteOutboxItem(item.seq, userId);
+          return { action: 'acked', message: ack.data.message };
+        }
+
+        const code = ack.error?.code;
+        if (code === 'RATE_LIMITED') {
+          const nextAttempts = (item.attempts || 0) + 1;
+          const backoffMs = Math.min(15_000, 2_000 * 2 ** Math.min(nextAttempts - 1, 3));
+          await updateOutboxItem(item.seq, userId, {
+            attempts: nextAttempts,
+            nextRetryAt: Date.now() + backoffMs,
+          });
+          return { action: 'wait', delayMs: backoffMs, rateLimited: true };
+        }
+
+        if (code === 'UNAUTHORIZED') {
+          return { action: 'auth_retry' };
+        }
+
+        if (code === 'DISCONNECTED' || code === 'TIMEOUT') {
+          await updateOutboxItem(item.seq, userId, {
+            nextRetryAt: Date.now() + 3_000,
+          });
+          return { action: 'wait', delayMs: 3_000, rateLimited: false };
+        }
+
+        if (code === 'IDENTITY_MISMATCH') {
+          return { action: 'identity_mismatch' };
+        }
+
+        const errorMessage = ack.error?.message || 'Failed to send message';
+        await markOutboxItemFailed(item.seq, userId, errorMessage);
+        return {
+          action: 'failed',
+          conversationId: item.conversationId,
+          clientId: item.clientId,
+          errorMessage,
+        };
       });
 
-      if (state.currentUser?.id !== item.ownerUserId) {
-        state.sendQueue = [];
+      if (stepResult.action === 'empty') {
+        showComposerNotice('');
         break;
       }
 
-      if (ack.ok) {
-        state.sendQueue.shift();
-        const serverMsg = ack.data.message;
-        if (mergeServerMessageIntoActive(serverMsg)) {
-          renderActiveMessages();
-        }
-        updateConversationAfterMessage(serverMsg);
-        if (state.sendQueue.length === 0) {
-          showComposerNotice('');
-        }
-        continue;
-      }
-
-      const errorCode = ack.error?.code;
-      if (errorCode === 'RATE_LIMITED') {
-        item.attempts += 1;
-        const backoffMs = Math.min(15_000, 2_000 * 2 ** Math.min(item.attempts - 1, 3));
-        item.nextRetryAt = Date.now() + backoffMs;
-        updateOptimisticMessage(item.clientId, { status: 'queued' });
-        showComposerNotice('Rate limit reached — queued messages will retry automatically.');
-        scheduleQueueDrain(backoffMs);
+      if (stepResult.action === 'stop') {
         break;
       }
 
-      if (errorCode === 'DISCONNECTED' || errorCode === 'TIMEOUT') {
-        item.nextRetryAt = Date.now() + 3_000;
-        updateOptimisticMessage(item.clientId, { status: 'queued' });
-        if (isSocketConnected()) {
-          scheduleQueueDrain(3_000);
-        }
-        break;
-      }
-
-      if (errorCode === 'IDENTITY_MISMATCH') {
-        state.sendQueue = [];
+      if (stepResult.action === 'identity_mismatch') {
         reloadTabForChangedAccount();
         break;
       }
 
-      // Permanent failure (e.g. VALIDATION_ERROR, FORBIDDEN, NOT_FOUND)
-      state.sendQueue.shift();
-      updateOptimisticMessage(item.clientId, {
-        status: 'failed',
-        errorMessage: ack.error?.message || 'Failed to send message',
-      });
+      if (stepResult.action === 'auth_retry') {
+        try {
+          await refreshAccessToken();
+          nudgeSocketReconnect();
+          scheduleQueueDrain(1_000);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            redirectToLogin('expired');
+          } else {
+            scheduleQueueDrain(3_000);
+          }
+        }
+        break;
+      }
+
+      if (stepResult.action === 'acked') {
+        const serverMsg = stepResult.message;
+        if (mergeServerMessageIntoActive(serverMsg)) {
+          renderActiveMessages();
+        }
+        updateConversationAfterMessage(serverMsg);
+        outboxChannel?.postMessage({
+          type: 'OUTBOX_CHANGED',
+          userId,
+          conversationId: serverMsg.conversationId,
+          message: serverMsg,
+        });
+        continue;
+      }
+
+      if (stepResult.action === 'failed') {
+        if (stepResult.conversationId === state.activeConversationId) {
+          const target = state.messages.find((m) => m.clientId === stepResult.clientId);
+          if (target) {
+            target.status = 'failed';
+            target.errorMessage = stepResult.errorMessage;
+            renderActiveMessages();
+          }
+        }
+        outboxChannel?.postMessage({
+          type: 'OUTBOX_CHANGED',
+          userId,
+          conversationId: stepResult.conversationId,
+        });
+        continue;
+      }
+
+      if (stepResult.action === 'wait') {
+        if (stepResult.rateLimited) {
+          showComposerNotice('Rate limit reached — pending messages will retry automatically.');
+        }
+        scheduleQueueDrain(stepResult.delayMs);
+        break;
+      }
     }
   } finally {
     state.drainingQueue = false;
   }
 }
 
-function enqueueMessage(conversationId, content, existingClientId = null) {
-  if (!state.currentUser || !conversationId) return;
+async function enqueueMessage(conversationId, content) {
+  const userId = state.currentUser?.id;
+  if (!userId || !conversationId) return;
 
-  const clientId = existingClientId || generateClientId();
-  const nowIso = new Date().toISOString();
-  const optimistic = {
-    id: clientId,
-    conversationId,
-    senderId: state.currentUser.id,
-    clientId,
-    content,
-    status: isSocketConnected() ? 'sending' : 'queued',
-    deliveredAt: null,
-    readAt: null,
-    createdAt: nowIso,
-  };
+  const clientId = generateClientId();
+  let record;
+  try {
+    record = await enqueueOutboxMessage({
+      userId,
+      conversationId,
+      clientId,
+      content,
+    });
+  } catch {
+    showComposerNotice('Unable to store message in offline queue.');
+    return;
+  }
 
   if (conversationId === state.activeConversationId) {
-    const existingIdx = state.messages.findIndex((m) => m.clientId === clientId);
-    if (existingIdx !== -1) {
-      state.messages[existingIdx] = optimistic;
-    } else {
-      state.messages.push(optimistic);
-    }
+    state.messages.push(outboxRecordToViewMessage(record));
     renderActiveMessages();
     scrollToBottom();
   }
 
-  state.sendQueue.push({
-    ownerUserId: state.currentUser.id,
+  outboxChannel?.postMessage({
+    type: 'OUTBOX_CHANGED',
+    userId,
     conversationId,
-    clientId,
-    content,
-    attempts: 0,
-    nextRetryAt: 0,
   });
 
-  void processSendQueue();
+  void processOutboxQueue();
 }
 
-function retryFailedMessage(msg) {
-  if (!msg?.conversationId || !msg?.content) return;
-  enqueueMessage(msg.conversationId, msg.content, msg.clientId);
+async function retryFailedMessage(msg) {
+  const userId = state.currentUser?.id;
+  if (!userId || !msg) return;
+
+  if (typeof msg.seq === 'number') {
+    await requeueOutboxItem(msg.seq, userId);
+  } else {
+    const records = await getOutboxForConversation(userId, msg.conversationId);
+    const match = records.find((r) => r.clientId === msg.clientId);
+    if (match) {
+      await requeueOutboxItem(match.seq, userId);
+    }
+  }
+
+  msg.status = 'pending';
+  msg.errorMessage = null;
+  renderActiveMessages();
+
+  outboxChannel?.postMessage({
+    type: 'OUTBOX_CHANGED',
+    userId,
+    conversationId: msg.conversationId,
+  });
+
+  void processOutboxQueue();
 }
 
-function dismissFailedMessage(msg) {
+async function dismissFailedMessage(msg) {
+  const userId = state.currentUser?.id;
+  if (!userId || !msg) return;
+
+  await deleteOutboxItemByClientId(userId, msg.clientId);
   state.messages = state.messages.filter((m) => m.clientId !== msg.clientId);
   renderActiveMessages();
+
+  outboxChannel?.postMessage({
+    type: 'OUTBOX_CHANGED',
+    userId,
+    conversationId: msg.conversationId,
+  });
 }
 
 function handleMessageSubmit(event) {
@@ -1105,7 +1265,7 @@ function handleMessageSubmit(event) {
   showComposerNotice('');
   els.messageInput.value = '';
   emitTypingStopIfActive();
-  enqueueMessage(conversationId, content);
+  void enqueueMessage(conversationId, content);
 }
 
 async function syncMissedMessagesOnConnect({ isReconnect }) {
@@ -1317,7 +1477,7 @@ function startRealtimeSocket() {
       } else if (state.activeConversationId) {
         await acknowledgeReadForActiveConversation();
       }
-      await processSendQueue();
+      await processOutboxQueue();
     },
     onMessageNew: handleIncomingMessageNew,
     onMessageStatus: handleIncomingMessageStatus,
@@ -1416,7 +1576,6 @@ onSessionChanged((event) => {
       reloadTabForChangedAccount();
       return;
     }
-    // Same account logged in elsewhere: refresh in-memory token and socket auth immediately.
     void refreshAccessToken()
       .then(() => fetchCurrentUser())
       .then((user) => {
@@ -1427,6 +1586,38 @@ onSessionChanged((event) => {
       .catch(() => {
         reloadTabForChangedAccount();
       });
+  }
+});
+
+if (outboxChannel) {
+  outboxChannel.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || data.type !== 'OUTBOX_CHANGED') return;
+    if (!state.currentUser || data.userId !== state.currentUser.id) return;
+
+    if (data.message) {
+      updateConversationAfterMessage(data.message);
+      if (data.message.conversationId === state.activeConversationId) {
+        if (mergeServerMessageIntoActive(data.message)) {
+          renderActiveMessages();
+        }
+      }
+    } else if (data.conversationId === state.activeConversationId) {
+      void syncActiveOutboxView();
+    }
+  });
+}
+
+window.addEventListener('online', () => {
+  if (state.currentUser) {
+    nudgeSocketReconnect();
+    void processOutboxQueue();
+  }
+});
+
+window.addEventListener('offline', () => {
+  if (!isSocketConnected()) {
+    updateConnectionPill('disconnected');
   }
 });
 

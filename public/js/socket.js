@@ -1,5 +1,11 @@
 // Socket.IO client manager bound to a single authenticated user identity.
-import { ApiError, getAccessToken, getTokenUserId, refreshAccessToken } from './api.js';
+import {
+  ApiError,
+  getAccessToken,
+  getTokenUserId,
+  isAccessTokenExpiringSoon,
+  refreshAccessToken,
+} from './api.js';
 
 let activeSocket = null;
 let boundUserId = null;
@@ -24,9 +30,15 @@ export function isSocketConnected() {
   return Boolean(activeSocket?.connected);
 }
 
+export function nudgeSocketReconnect() {
+  if (activeSocket && !activeSocket.connected) {
+    activeSocket.connect();
+  }
+}
+
 /**
  * Connect Socket.IO for expectedUserId.
- * Re-reads the latest in-memory access token on every handshake/reconnect
+ * Proactively refreshes expired/expiring access tokens before reconnecting
  * and refuses to connect or emit if the token identity ever diverges.
  */
 export function connectSocket({
@@ -54,18 +66,31 @@ export function connectSocket({
   onConnectionState?.('connecting');
 
   const socket = window.io({
-    auth: (cb) => {
-      const token = getAccessToken();
-      const tokenUserId = getTokenUserId(token);
-      if (tokenUserId && boundUserId && tokenUserId !== boundUserId) {
+    auth: async (cb) => {
+      try {
+        let token = getAccessToken();
+        if (!token || isAccessTokenExpiringSoon(10_000, token)) {
+          token = await refreshAccessToken();
+        }
+        const tokenUserId = getTokenUserId(token);
+        if (tokenUserId && boundUserId && tokenUserId !== boundUserId) {
+          cb({ token: '' });
+          queueMicrotask(() => {
+            disconnectSocket();
+            onIdentityMismatch?.(tokenUserId);
+          });
+          return;
+        }
+        cb({ token: token || '' });
+      } catch (err) {
         cb({ token: '' });
-        queueMicrotask(() => {
-          disconnectSocket();
-          onIdentityMismatch?.(tokenUserId);
-        });
-        return;
+        if (err instanceof ApiError && err.status === 401) {
+          queueMicrotask(() => {
+            disconnectSocket();
+            onAuthError?.(err);
+          });
+        }
       }
-      cb({ token: token || '' });
     },
     reconnection: true,
     reconnectionDelay: 1000,

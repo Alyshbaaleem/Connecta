@@ -646,6 +646,11 @@
   text-underline-offset: 2px;
 }
 
+.message-status.is-pending {
+  font-style: italic;
+  opacity: 0.9;
+}
+
 .message-error-actions {
   display: flex;
   align-items: center;

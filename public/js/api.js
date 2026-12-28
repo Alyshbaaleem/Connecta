@@ -98,6 +98,13 @@ export function getTokenUserId(token = accessToken) {
   return typeof payload?.sub === 'string' ? payload.sub : null;
 }
 
+export function isAccessTokenExpiringSoon(bufferMs = 15_000, token = accessToken) {
+  if (!token) return true;
+  const payload = decodeJwtPayload(token);
+  if (typeof payload?.exp !== 'number') return true;
+  return payload.exp * 1000 - Date.now() <= bufferMs;
+}
+
 function scheduleProactiveRefresh(token) {
   clearProactiveRefresh();
   const payload = decodeJwtPayload(token);
