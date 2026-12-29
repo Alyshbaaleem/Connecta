@@ -67,10 +67,8 @@ const els = {
   retrySessionBtn: document.getElementById('retry-session-btn'),
   chatApp: document.getElementById('chat-app'),
 
-  sidebarToggle: document.getElementById('sidebar-toggle'),
-  sidebarClose: document.getElementById('sidebar-close'),
-  sidebarBackdrop: document.getElementById('sidebar-backdrop'),
-  mobileOpenDrawerBtn: document.getElementById('mobile-open-drawer-btn'),
+  sidebarConnectionPill: document.getElementById('sidebar-connection-pill'),
+  mobileBackBtn: document.getElementById('mobile-back-btn'),
 
   userSearchInput: document.getElementById('user-search-input'),
   userSearchClear: document.getElementById('user-search-clear'),
@@ -223,11 +221,6 @@ function reloadTabForChangedAccount() {
   window.location.replace('/chat.html');
 }
 
-function setSidebarOpen(open) {
-  els.chatApp.classList.toggle('sidebar-open', open);
-  els.sidebarToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-}
-
 function updateConnectionPill(status) {
   const labels = {
     connected: 'Live',
@@ -235,8 +228,14 @@ function updateConnectionPill(status) {
     reconnecting: 'Reconnecting...',
     disconnected: 'Offline',
   };
-  els.connectionPill.textContent = labels[status] || 'Offline';
-  els.connectionPill.className = `session-pill is-${status}`;
+  const label = labels[status] || 'Offline';
+  const pillClass = `session-pill is-${status}`;
+  els.connectionPill.textContent = label;
+  els.connectionPill.className = pillClass;
+  if (els.sidebarConnectionPill) {
+    els.sidebarConnectionPill.textContent = label;
+    els.sidebarConnectionPill.className = `${pillClass} mobile-only-pill`;
+  }
 }
 
 function renderCurrentUser(user) {
@@ -421,6 +420,15 @@ function mergeServerMessageIntoActive(serverMsg) {
   return true;
 }
 
+function renderActiveMessagesPreservingScroll(wasNearBottom, prevScrollTop) {
+  renderActiveMessages();
+  if (wasNearBottom) {
+    scrollToBottom();
+  } else {
+    els.messagesViewport.scrollTop = prevScrollTop;
+  }
+}
+
 async function syncActiveOutboxView() {
   const convId = state.activeConversationId;
   const userId = state.currentUser?.id;
@@ -429,10 +437,10 @@ async function syncActiveOutboxView() {
   const outboxRecords = await getOutboxForConversation(userId, convId);
   const serverOnly = state.messages.filter((m) => OBJECT_ID_PATTERN.test(m.id || ''));
   const wasNearBottom = isNearBottom();
+  const prevScrollTop = els.messagesViewport.scrollTop;
 
   state.messages = mergeOutboxIntoMessages(serverOnly, outboxRecords);
-  renderActiveMessages();
-  if (wasNearBottom) scrollToBottom();
+  renderActiveMessagesPreservingScroll(wasNearBottom, prevScrollTop);
 }
 
 async function loadInitialConversations() {
@@ -821,7 +829,6 @@ async function reloadActiveHistoryOnReconnect(conversationId) {
     if (state.activeConversationId !== conversationId) return;
 
     const wasNearBottom = isNearBottom();
-    const prevScrollHeight = els.messagesViewport.scrollHeight;
     const prevScrollTop = els.messagesViewport.scrollTop;
 
     const freshChronological = [...data.messages].reverse();
@@ -849,13 +856,7 @@ async function reloadActiveHistoryOnReconnect(conversationId) {
       state.messagesHasMore = data.hasMore;
     }
 
-    renderActiveMessages();
-    if (wasNearBottom) {
-      scrollToBottom();
-    } else {
-      els.messagesViewport.scrollTop =
-        prevScrollTop + (els.messagesViewport.scrollHeight - prevScrollHeight);
-    }
+    renderActiveMessagesPreservingScroll(wasNearBottom, prevScrollTop);
 
     await acknowledgeDeliveredForMessages(freshChronological);
     await acknowledgeReadForActiveConversation();
@@ -1131,8 +1132,10 @@ async function processOutboxQueue() {
 
       if (stepResult.action === 'acked') {
         const serverMsg = stepResult.message;
+        const wasNearBottom = isNearBottom();
+        const prevScrollTop = els.messagesViewport.scrollTop;
         if (mergeServerMessageIntoActive(serverMsg)) {
-          renderActiveMessages();
+          renderActiveMessagesPreservingScroll(wasNearBottom, prevScrollTop);
         }
         updateConversationAfterMessage(serverMsg);
         outboxChannel?.postMessage({
@@ -1148,9 +1151,11 @@ async function processOutboxQueue() {
         if (stepResult.conversationId === state.activeConversationId) {
           const target = state.messages.find((m) => m.clientId === stepResult.clientId);
           if (target) {
+            const wasNearBottom = isNearBottom();
+            const prevScrollTop = els.messagesViewport.scrollTop;
             target.status = 'failed';
             target.errorMessage = stepResult.errorMessage;
-            renderActiveMessages();
+            renderActiveMessagesPreservingScroll(wasNearBottom, prevScrollTop);
           }
         }
         outboxChannel?.postMessage({
@@ -1283,6 +1288,7 @@ async function syncMissedMessagesOnConnect({ isReconnect }) {
 
     let activeChanged = false;
     const wasNearBottom = isNearBottom();
+    const prevScrollTop = els.messagesViewport.scrollTop;
     const batchForDelivered = [];
 
     for (const msg of synced) {
@@ -1303,8 +1309,7 @@ async function syncMissedMessagesOnConnect({ isReconnect }) {
     }
 
     if (activeChanged) {
-      renderActiveMessages();
-      if (wasNearBottom) scrollToBottom();
+      renderActiveMessagesPreservingScroll(wasNearBottom, prevScrollTop);
     }
 
     if (batchForDelivered.length > 0) {
@@ -1328,11 +1333,9 @@ function handleIncomingMessageNew(payload) {
     document.visibilityState === 'visible';
 
   const wasNearBottom = isNearBottom();
+  const prevScrollTop = els.messagesViewport.scrollTop;
   if (mergeServerMessageIntoActive(message)) {
-    renderActiveMessages();
-    if (wasNearBottom || isMine) {
-      scrollToBottom();
-    }
+    renderActiveMessagesPreservingScroll(wasNearBottom, prevScrollTop);
   }
 
   updateConversationAfterMessage(message, {
@@ -1488,6 +1491,26 @@ function startRealtimeSocket() {
   });
 }
 
+function closeActiveConversationToList() {
+  emitTypingStopIfActive();
+  state.messagesController?.abort();
+  state.activeConversationId = null;
+  state.messages = [];
+  state.messagesNextCursor = null;
+  state.messagesHasMore = false;
+  state.loadingOlderMessages = false;
+  window.history.replaceState(null, '', '/chat.html');
+
+  els.chatApp.classList.remove('has-active-chat');
+  els.activePeer.hidden = true;
+  els.workspaceTitle.hidden = false;
+  els.chatThread.hidden = true;
+  els.chatEmptyStage.hidden = false;
+  els.typingIndicator.hidden = true;
+  showComposerNotice('');
+  syncConversationsListUI();
+}
+
 async function selectConversation(conversation) {
   if (state.activeConversationId !== conversation.id) {
     emitTypingStopIfActive();
@@ -1496,11 +1519,11 @@ async function selectConversation(conversation) {
   state.activeConversationId = conversation.id;
   window.history.replaceState(null, '', `#c=${encodeURIComponent(conversation.id)}`);
 
+  els.chatApp.classList.add('has-active-chat');
   renderActiveHeader(conversation);
   els.chatEmptyStage.hidden = true;
   els.chatThread.hidden = false;
   syncConversationsListUI();
-  setSidebarOpen(false);
 
   await loadInitialMessages(conversation.id);
 }
@@ -1598,8 +1621,10 @@ if (outboxChannel) {
     if (data.message) {
       updateConversationAfterMessage(data.message);
       if (data.message.conversationId === state.activeConversationId) {
+        const wasNearBottom = isNearBottom();
+        const prevScrollTop = els.messagesViewport.scrollTop;
         if (mergeServerMessageIntoActive(data.message)) {
-          renderActiveMessages();
+          renderActiveMessagesPreservingScroll(wasNearBottom, prevScrollTop);
         }
       }
     } else if (data.conversationId === state.activeConversationId) {
@@ -1627,18 +1652,8 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-els.sidebarToggle?.addEventListener('click', () => setSidebarOpen(true));
-els.mobileOpenDrawerBtn?.addEventListener('click', () => {
-  setSidebarOpen(true);
-  els.userSearchInput?.focus();
-});
-els.sidebarClose?.addEventListener('click', () => setSidebarOpen(false));
-els.sidebarBackdrop?.addEventListener('click', () => setSidebarOpen(false));
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && els.chatApp.classList.contains('sidebar-open')) {
-    setSidebarOpen(false);
-    els.sidebarToggle?.focus();
-  }
+els.mobileBackBtn?.addEventListener('click', () => {
+  closeActiveConversationToList();
 });
 
 els.userSearchInput?.addEventListener('input', handleSearchInput);
@@ -1682,6 +1697,11 @@ els.messageInput?.addEventListener('keydown', (event) => {
     event.preventDefault();
     els.messageForm?.requestSubmit();
   }
+});
+els.messageInput?.addEventListener('focus', () => {
+  requestAnimationFrame(() => {
+    els.messageForm?.scrollIntoView({ block: 'nearest' });
+  });
 });
 els.messageInput?.addEventListener('blur', () => {
   emitTypingStopIfActive();

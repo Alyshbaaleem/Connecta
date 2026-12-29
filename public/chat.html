@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
     <title>Chat — Connecta</title>
     <link rel="stylesheet" href="/css/tokens.css" />
     <link rel="stylesheet" href="/css/base.css" />
@@ -20,22 +20,15 @@
     </div>
 
     <div id="chat-app" class="chat-app" hidden>
-      <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
-
       <aside id="chat-sidebar" class="chat-sidebar" aria-label="Conversations and search">
         <div class="sidebar-header">
           <a class="brand-mark" href="/chat.html">
             <span class="brand-badge" aria-hidden="true">C</span>
             <span>Connecta</span>
           </a>
-          <button
-            id="sidebar-close"
-            class="btn btn-ghost btn-compact sidebar-close"
-            type="button"
-            aria-label="Close navigation menu"
-          >
-            Close
-          </button>
+          <span id="sidebar-connection-pill" class="session-pill is-connecting mobile-only-pill" aria-hidden="true">
+            Connecting...
+          </span>
         </div>
 
         <div class="sidebar-search">
@@ -162,13 +155,12 @@
         <header class="chat-topbar">
           <div class="topbar-left">
             <button
-              id="sidebar-toggle"
-              class="btn btn-secondary sidebar-toggle"
+              id="mobile-back-btn"
+              class="btn btn-ghost mobile-back-btn"
               type="button"
-              aria-controls="chat-sidebar"
-              aria-expanded="false"
+              aria-label="Back to conversations"
             >
-              Chats
+              &larr; Back
             </button>
 
             <h1 id="workspace-title" class="topbar-title">Connecta</h1>
@@ -226,13 +218,6 @@
             </dl>
 
             <div class="panel-actions">
-              <button
-                id="mobile-open-drawer-btn"
-                class="btn btn-primary mobile-open-drawer-btn"
-                type="button"
-              >
-                Open chats &amp; search
-              </button>
               <button id="refresh-session-btn" class="btn btn-secondary" type="button">
                 Refresh session token
               </button>
